@@ -122,3 +122,8 @@ variable "aws_region" {
   description = "AWS region"
   type        = string
 }
+
+variable "staging_key_arn" {
+  description = "ARN of staging KMS key, also used to encrypt scan_trigger's environment variables (works around AWS-managed aws/lambda key grant issues)"
+  type        = string
+}

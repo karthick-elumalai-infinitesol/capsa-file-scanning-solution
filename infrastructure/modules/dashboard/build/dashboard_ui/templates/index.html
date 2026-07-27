@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CAPSA - File Scan Operations Dashboard</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon">C</div>
+        <div>
+          <h2>CAPSA</h2>
+          <p>File Security</p>
+        </div>
+      </div>
+      <nav>
+        <a id="nav-dashboard" class="active" onclick="showView('dashboard')">Dashboard</a>
+        <a id="nav-quarantine" onclick="showView('quarantine')">Quarantine</a>
+        <a id="nav-partners" onclick="showView('partners')">Partners</a>
+        <a id="nav-inventory" onclick="showView('inventory')">Inventory</a>
+      </nav>
+    </aside>
+
+    <main class="main">
+      <section id="view-dashboard" class="view active">
+        <header class="page-header-bar">
+          <div>
+            <h1>Enterprise File Scan Operations</h1>
+            <p class="page-header-sub">
+              Automated file scanning pipeline: SFTP upload &rarr; ClamAV scan &rarr; Smart routing to clean or quarantine.
+              Files flow through real-time at <span id="throughputRate">-</span>.
+            </p>
+          </div>
+          <span class="live-pill"><span class="live-dot"></span>Live</span>
+        </header>
+
+        <section class="cards big-cards">
+          <div class="card card-staging">
+            <div class="card-icon staging-icon">S</div>
+            <div>
+              <span>Staging (Incoming)</span>
+              <strong id="stagingCount">-</strong>
+              <p id="stagingSize">-</p>
+            </div>
+          </div>
+          <div class="card card-clean">
+            <div class="card-icon clean-icon">C</div>
+            <div>
+              <span>Clean Bucket</span>
+              <strong id="cleanCount">-</strong>
+              <p id="cleanSize">-</p>
+            </div>
+          </div>
+          <div class="card card-quarantine">
+            <div class="card-icon quarantine-icon">Q</div>
+            <div>
+              <span>Quarantine</span>
+              <strong id="quarantineCount">-</strong>
+              <p id="quarantineSize">-</p>
+            </div>
+          </div>
+          <div class="card card-sftp-big">
+            <div class="card-icon sftp-icon">S</div>
+            <div>
+              <span>SFTP Server</span>
+              <strong id="sftpStatusText">-</strong>
+              <p id="sftpVersion">-</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="cards stats-row">
+          <div class="stat-box">
+            <span>Active Partners</span>
+            <strong id="activePartners">0</strong>
+          </div>
+          <div class="stat-box">
+            <span>Files Processed</span>
+            <strong id="totalProcessed">-</strong>
+          </div>
+          <div class="stat-box">
+            <span>Threats Detected</span>
+            <strong id="totalThreats" class="threat-number">-</strong>
+          </div>
+          <div class="stat-box">
+            <span>Pipeline Status</span>
+            <strong id="pipelineStatus" style="color:#16a34a">Operational</strong>
+          </div>
+        </section>
+
+        <section class="flow-section">
+          <h2>Scan Pipeline</h2>
+          <div class="flow-grid">
+            <div class="flow-node">
+              <div class="node-icon upload">1</div>
+              <h3>SFTP Upload</h3>
+              <p>Partners upload files via SFTPGo (port 2022) to S3 staging.</p>
+              <span class="flow-tag">s3://capsa-staging</span>
+            </div>
+            <div class="connector"></div>
+            <div class="flow-node">
+              <div class="node-icon scanner">2</div>
+              <h3>ClamAV Scan</h3>
+              <p>S3 event triggers Lambda &rarr; Redis queue &rarr; ECS worker runs ClamAV.</p>
+              <span class="flow-tag">clamd stream</span>
+            </div>
+            <div class="connector"></div>
+            <div class="flow-node">
+              <div class="node-icon route">3</div>
+              <h3>Routing Engine</h3>
+              <p>Clean files &rarr; clean bucket. Infected &rarr; quarantine with Object Lock.</p>
+              <span class="flow-tag">HIPAA Compliant</span>
+            </div>
+            <div class="connector"></div>
+            <div class="flow-node">
+              <div class="node-icon report">4</div>
+              <h3>Alerts &amp; Reports</h3>
+              <p>SNS email alerts for threats, daily CSV reports to operations.</p>
+              <span class="flow-tag">Audit-Ready</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="scan-flow compact-flow">
+          <h2>System Health</h2>
+          <div class="flow-grid health-grid">
+            <div class="health-item">
+              <span class="health-label">SFTPGo API</span>
+              <span class="health-dot online"></span>
+              <span class="health-status" id="healthSftp">Checking...</span>
+            </div>
+            <div class="health-item">
+              <span class="health-label">S3 Staging</span>
+              <span class="health-dot online"></span>
+              <span class="health-status" id="healthStaging">Online</span>
+            </div>
+            <div class="health-item">
+              <span class="health-label">ClamAV</span>
+              <span class="health-dot online"></span>
+              <span class="health-status" id="healthClamav">Active</span>
+            </div>
+            <div class="health-item">
+              <span class="health-label">SNS Alerts</span>
+              <span class="health-dot online"></span>
+              <span class="health-status" id="healthSns">Active</span>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <section id="view-quarantine" class="view">
+        <section class="panel">
+          <div class="panel-header">
+            <h2>Quarantined Files</h2>
+            <p>Files flagged as threats by ClamAV, awaiting review.</p>
+          </div>
+          <div class="table-toolbar">
+            <input type="search" id="quarantineSearch" placeholder="Search file, partner, or threat..." oninput="applyQuarantineFilter()" />
+            <select id="quarantineStatusFilter" onchange="applyQuarantineFilter()">
+              <option value="">All Statuses</option>
+            </select>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>File</th>
+                  <th data-sort="size" onclick="sortQuarantineBy('size')">Size <span class="sort-ind">↕</span></th>
+                  <th>Threat</th>
+                  <th>Partner</th>
+                  <th>Batch</th>
+                  <th>Status</th>
+                  <th data-sort="last_modified" onclick="sortQuarantineBy('last_modified')">Date <span class="sort-ind">↓</span></th>
+                </tr>
+              </thead>
+              <tbody id="quarantineTable"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <section id="view-partners" class="view">
+        <section class="panel">
+          <div class="panel-header">
+            <h2>Connected Partners</h2>
+            <p>M&amp;A companies with active SFTP access for file migration.</p>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Username</th>
+                  <th>Company</th>
+                  <th>Home Dir</th>
+                  <th>S3 Prefix</th>
+                  <th>Auth</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="sftpUsersTable"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <section id="view-inventory" class="view">
+        <section class="panel">
+          <div class="tab-header">
+            <div>
+              <h2>Scan Inventory</h2>
+              <p>Full detail on every file scan and every performance run.</p>
+            </div>
+            <div class="tab-buttons">
+              <button class="tab-btn active" onclick="switchInventoryTab('filescans')">File Scans</button>
+              <button class="tab-btn" onclick="switchInventoryTab('runs')">Performance Runs</button>
+            </div>
+          </div>
+
+          <div class="tab-panel active" id="inv-panel-filescans">
+            <div class="table-toolbar">
+              <input type="search" id="fileScanSearch" placeholder="Search file, partner, or threat..." oninput="applyFileScanFilter()" />
+              <select id="fileScanStatusFilter" onchange="applyFileScanFilter()">
+                <option value="">All Statuses</option>
+              </select>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>File</th>
+                    <th>Bucket</th>
+                    <th data-sort="size" onclick="sortFileScanBy('size')">Size <span class="sort-ind">↕</span></th>
+                    <th data-sort="status" onclick="sortFileScanBy('status')">Status <span class="sort-ind">↕</span></th>
+                    <th>Threat</th>
+                    <th>Partner</th>
+                    <th>Batch</th>
+                    <th data-sort="last_modified" onclick="sortFileScanBy('last_modified')">Scanned At <span class="sort-ind">↓</span></th>
+                  </tr>
+                </thead>
+                <tbody id="fileScansTable"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="tab-panel" id="inv-panel-runs">
+            <div class="table-toolbar">
+              <input type="search" id="scanRunSearch" placeholder="Search run ID..." oninput="applyScanRunFilter()" />
+              <select id="scanRunStatusFilter" onchange="applyScanRunFilter()">
+                <option value="">All Statuses</option>
+                <option value="QUEUED">Queued</option>
+                <option value="RUNNING">Running</option>
+                <option value="COMPLETED">Completed</option>
+                <option value="FAILED">Failed</option>
+                <option value="TIMEOUT">Timeout</option>
+              </select>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Run ID</th>
+                    <th>Status</th>
+                    <th data-sort="file_count" onclick="sortScanRunBy('file_count')">Files <span class="sort-ind">↕</span></th>
+                    <th data-sort="total_size_mb" onclick="sortScanRunBy('total_size_mb')">Total Size <span class="sort-ind">↕</span></th>
+                    <th data-sort="duration_seconds" onclick="sortScanRunBy('duration_seconds')">Duration <span class="sort-ind">↕</span></th>
+                    <th data-sort="started_at" onclick="sortScanRunBy('started_at')">Started <span class="sort-ind">↓</span></th>
+                    <th>Completed</th>
+                  </tr>
+                </thead>
+                <tbody id="scanRunsTable"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <div class="modal-overlay hidden" id="detailModal" onclick="if (event.target === this) closeDetail()">
+    <div class="modal">
+      <button class="modal-close" onclick="closeDetail()">&times;</button>
+      <h3 id="detailTitle">Details</h3>
+      <dl class="detail-fields" id="detailFields"></dl>
+    </div>
+  </div>
+
+  <script src="/static/dashboard.js"></script>
+</body>
+</html>

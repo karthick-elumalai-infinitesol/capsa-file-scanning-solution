@@ -147,3 +147,9 @@ variable "sftpgo_admin_password" {
   type        = string
   sensitive   = true
 }
+
+variable "public_subnet_ids" {
+  description = "Public subnets (IGW-routed) for the SFTPGo direct public IP and the upload-api ALB"
+  type        = list(string)
+  default     = []
+}

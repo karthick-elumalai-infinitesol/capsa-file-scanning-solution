@@ -142,6 +142,7 @@ module "lambda" {
   jira_username              = var.jira_username
   jira_project_key           = var.jira_project_key
   aws_region                 = var.aws_region
+  staging_key_arn            = module.security.staging_key_arn
 }
 
 # ── S3 Bucket Notification (to scan_trigger Lambda) ──────────────────────
@@ -175,7 +176,7 @@ resource "aws_cloudtrail" "main" {
   include_global_service_events = true
   is_multi_region_trail         = true
   enable_log_file_validation    = true
-  sns_topic_name                = aws_sns_topic.security_alerts.arn != "" ? aws_sns_topic.security_alerts.arn : null
+  sns_topic_name                = aws_sns_topic.security_alerts.name
 
   depends_on = [module.s3]
 
@@ -226,6 +227,37 @@ module "ecs" {
   staging_bucket_name         = module.s3.staging_bucket_id
   sftpgo_task_role_arn        = module.iam.sftpgo_role_arn
   aws_account_id              = local.account_id
+
+  # SFTPGo public IP — requires IGW-routed subnets, not the private worker subnets
+  sftpgo_subnet_ids       = var.public_subnet_ids
+  sftpgo_assign_public_ip = true
+
+  # Upload API (HTTP intake proxy behind an internet-facing ALB)
+  vpc_id                   = var.vpc_id
+  alb_subnet_ids           = var.public_subnet_ids
+  upload_api_alb_sg_id     = module.networking.upload_api_alb_sg_id
+  upload_api_service_sg_id = module.networking.upload_api_service_sg_id
+  upload_api_task_role_arn = module.iam.upload_api_role_arn
+}
+
+# ── Dashboard UI (Lambda + minimal API Gateway HTTP API) ─────────────────
+
+module "dashboard" {
+  source = "./modules/dashboard"
+
+  environment           = var.environment
+  aws_region            = var.aws_region
+  aws_account_id        = local.account_id
+  subnet_ids            = module.networking.subnet_ids
+  security_group_ids    = module.networking.security_group_ids
+  staging_bucket_id     = module.s3.staging_bucket_id
+  staging_bucket_arn    = module.s3.staging_bucket_arn
+  clean_bucket_id       = module.s3.clean_bucket_id
+  clean_bucket_arn      = module.s3.clean_bucket_arn
+  quarantine_bucket_id  = module.s3.quarantine_bucket_id
+  quarantine_bucket_arn = module.s3.quarantine_bucket_arn
+  sftpgo_dns_name       = module.networking.sftpgo_dns_name
+  sftpgo_admin_password = var.sftpgo_admin_password
 }
 
 # ── Monitoring (Alarms, EventBridge) ─────────────────────────────────────

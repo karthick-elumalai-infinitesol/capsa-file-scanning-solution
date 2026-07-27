@@ -24,12 +24,12 @@ clamav_memory = 2048
 lambda_timeout = 300
 lambda_memory  = 1024
 
-# VPC — set these to your existing VPC resources
-vpc_id               = ""
-subnet_ids           = []
-route_table_ids      = []
+# VPC — CAPSA dedicated VPC
+vpc_id               = "vpc-0ac3943d4ec969d06"
+subnet_ids           = ["subnet-01533d6ac6610011e", "subnet-0dec569410213fcb6"]
+route_table_ids      = ["rtb-02d231b092370f3dd"]
 security_group_ids   = []
-ecs_assign_public_ip = true
+ecs_assign_public_ip = false
 
 # GuardDuty
 guardduty_findings_lookback_minutes = 60
@@ -43,3 +43,7 @@ redis_url = "redis://redis.capsa.internal:6379/0"
 
 # SFTPGo
 sftpgo_admin_password = "change-me-in-production"
+
+# Public subnets (IGW-routed) — capsa-prod-public-rt (rtb-0de362215abb8562a)
+# Used for the SFTPGo direct public IP and the upload-api ALB
+public_subnet_ids = ["subnet-0d81da973011b3662", "subnet-089657d3b937ecbdc"]

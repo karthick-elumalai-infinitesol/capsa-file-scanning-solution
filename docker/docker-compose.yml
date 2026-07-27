@@ -213,12 +213,17 @@ services:
 
   # ===========================================================================
   # SFTPGo — Cost-effective SFTP server for partner file uploads
-  # Each partner gets a chroot'd home directory mapped to their S3 staging prefix
+  # Each partner gets a chroot'd home directory on local disk. A post-upload
+  # hook (docker/hooks/s3_upload_hook.py, baked into docker/Dockerfile.sftpgo)
+  # pushes every completed upload to the S3 staging bucket via boto3.
   # REST API available for automated user provisioning (port 8080 admin)
-  # Supports SSH key auth, per-user S3 backends, rate limiting, IP whitelisting
+  # Supports SSH key auth, rate limiting, IP whitelisting
   # ===========================================================================
   sftpgo:
-    image: drakkan/sftpgo:v2.7.4
+    build:
+      context: .
+      dockerfile: Dockerfile.sftpgo
+    image: capsa-sftpgo:enterprise
     container_name: capsa-sftpgo
     restart: unless-stopped
     networks:
@@ -235,17 +240,17 @@ services:
       SFTPGO_DATA_PROVIDER__DRIVER: bolt
       SFTPGO_DATA_PROVIDER__BOLTDB__PATH: /srv/sftpgo/sftpgo.db
       SFTPGO_DATA_PROVIDER__CREATE_DEFAULT_ADMIN: "true"
-      SFTPGO_S3_PROVIDER__BUCKET: "${AWS_STAGING_BUCKET:-capsa-staging}"
-      SFTPGO_S3_PROVIDER__REGION: "${AWS_REGION:-us-east-2}"
-      SFTPGO_S3_PROVIDER__KEY_PREFIX: ""
       SFTPGO_SFTPD__PIPEFILE_DIR: /tmp
       TMPDIR: "/tmp"
+      # Consumed by docker/hooks/s3_upload_hook.py, not by SFTPGo itself
+      AWS_STAGING_BUCKET: "${AWS_STAGING_BUCKET:-capsa-staging}"
+      AWS_REGION: "${AWS_REGION:-us-east-2}"
       AWS_ACCESS_KEY_ID: "${AWS_ACCESS_KEY_ID}"
       AWS_SECRET_ACCESS_KEY: "${AWS_SECRET_ACCESS_KEY}"
       AWS_SESSION_TOKEN: "${AWS_SESSION_TOKEN}"
     volumes:
       - sftpgo-data:/srv/sftpgo
-      - ./sftpgo.json:/etc/sftpgo/sftpgo.json
+      - ./sftpgo.json:/etc/sftpgo/sftpgo.json.tmpl
     healthcheck:
       test: ["CMD", "sftpgo", "ping"]
       interval: 15s

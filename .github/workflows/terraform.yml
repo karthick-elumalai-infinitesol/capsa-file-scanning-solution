@@ -1,0 +1,132 @@
+name: Terraform Infrastructure
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'infrastructure/**'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'infrastructure/**'
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Terraform action'
+        required: true
+        default: 'plan'
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+          - validate
+      environment:
+        description: 'Target environment'
+        required: true
+        default: 'staging'
+        type: choice
+        options:
+          - staging
+          - production
+
+env:
+  TF_VERSION: '1.8.0'
+  AWS_REGION: ${{ secrets.AWS_DEFAULT_REGION }}
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  terraform:
+    name: Terraform ${{ github.event.inputs.action || 'plan' }}
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment || 'staging' }}
+    defaults:
+      run:
+        working-directory: ./infrastructure
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive -diff
+
+      - name: Terraform Init
+        run: terraform init -upgrade
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        if: github.event.inputs.action == 'plan' || github.event_name == 'pull_request'
+        id: plan
+        run: |
+          terraform plan -out=tfplan -input=false
+        env:
+          TF_VAR_environment: ${{ github.event.inputs.environment || 'staging' }}
+          TF_VAR_sftpgo_admin_password: ${{ secrets.SFTPGO_ADMIN_PASSWORD }}
+          TF_VAR_jira_api_token: ${{ secrets.JIRA_API_TOKEN }}
+          TF_VAR_defectdojo_api_key: ${{ secrets.DEFECTDOJO_API_KEY }}
+
+      - name: Upload Terraform Plan
+        if: github.event.inputs.action == 'plan' || github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan
+          path: infrastructure/tfplan
+          retention-days: 7
+
+      - name: Terraform Apply
+        if: github.event.inputs.action == 'apply' && (github.event.inputs.environment == 'staging' || github.event.inputs.environment == 'production')
+        run: |
+          terraform apply -no-color tfplan
+        env:
+          TF_VAR_environment: ${{ github.event.inputs.environment }}
+          TF_VAR_sftpgo_admin_password: ${{ secrets.SFTPGO_ADMIN_PASSWORD }}
+          TF_VAR_jira_api_token: ${{ secrets.JIRA_API_TOKEN }}
+          TF_VAR_defectdojo_api_key: ${{ secrets.DEFECTDOJO_API_KEY }}
+
+      - name: Terraform Destroy
+        if: github.event.inputs.action == 'destroy' && github.event.inputs.environment == 'staging'
+        run: |
+          terraform destroy -no-color -auto-approve
+        env:
+          TF_VAR_environment: ${{ github.event.inputs.environment }}
+          TF_VAR_sftpgo_admin_password: ${{ secrets.SFTPGO_ADMIN_PASSWORD }}
+          TF_VAR_jira_api_token: ${{ secrets.JIRA_API_TOKEN }}
+          TF_VAR_defectdojo_api_key: ${{ secrets.DEFECTDOJO_API_KEY }}
+
+      - name: Terraform Output
+        if: github.event.inputs.action == 'apply'
+        run: terraform output -json
+
+  terraform-docs:
+    name: Generate Terraform Docs
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Generate Terraform Docs
+        uses: terraform-docs/gh-actions@v1
+        with:
+          working-dir: ./infrastructure
+          output-file: README.md
+          output-method: inject
+          git-push: "true"
+          git-commit-message: "docs: update terraform documentation [skip ci]"

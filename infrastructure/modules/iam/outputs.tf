@@ -58,6 +58,11 @@ output "sftpgo_role_name" {
   description = "Name of SFTPGo ECS task role"
 }
 
+output "upload_api_role_arn" {
+  value       = aws_iam_role.upload_api.arn
+  description = "ARN of upload-api ECS task role"
+}
+
 output "migration_team_role_arn" {
   value       = aws_iam_role.migration_team.arn
   description = "ARN of migration team IAM role"

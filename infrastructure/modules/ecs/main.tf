@@ -145,9 +145,12 @@ resource "aws_ecs_task_definition" "redis" {
       portMappings = [
         {
           containerPort = 6379
+          hostPort      = 6379
           protocol      = "tcp"
         },
       ]
+
+      environment = []
 
       logConfiguration = {
         logDriver = "awslogs"
@@ -168,9 +171,14 @@ resource "aws_ecs_task_definition" "redis" {
 
       linuxParameters = {
         capabilities = {
+          add  = []
           drop = ["ALL"]
         }
       }
+
+      mountPoints    = []
+      volumesFrom    = []
+      systemControls = []
 
       readonlyRootFilesystem = true
     },
@@ -245,10 +253,12 @@ resource "aws_ecs_task_definition" "sftpgo" {
       portMappings = [
         {
           containerPort = 2022
+          hostPort      = 2022
           protocol      = "tcp"
         },
         {
           containerPort = 8080
+          hostPort      = 8080
           protocol      = "tcp"
         },
       ]
@@ -261,13 +271,17 @@ resource "aws_ecs_task_definition" "sftpgo" {
         { name = "SFTPGO_HTTPD__BINDINGS__0__PORT", value = "8080" },
         { name = "SFTPGO_DATA_PROVIDER__DRIVER", value = "bolt" },
         { name = "SFTPGO_DATA_PROVIDER__BOLTDB__PATH", value = "/srv/sftpgo/sftpgo.db" },
-        { name = "SFTPGO_S3_PROVIDER__BUCKET", value = var.staging_bucket_name },
-        { name = "SFTPGO_S3_PROVIDER__REGION", value = var.aws_region },
-        { name = "SFTPGO_S3_PROVIDER__KEY_PREFIX", value = "" },
-        { name = "SFTPGO_S3_PROVIDER__UPLOAD_MODE", value = "1" },
         { name = "SFTPGO_COMMON__UPLOAD_MODE", value = "2" },
         { name = "SFTPGO_COMMON__TEMP_PATH", value = "/tmp" },
         { name = "TMPDIR", value = "/tmp" },
+        # Consumed by docker/hooks/s3_upload_hook.py via sftpgo.json's
+        # command.env, not by SFTPGo itself (SFTPGo has no global S3 backend
+        # config - filesystem config is per-user/folder). AWS credentials
+        # come from the task role (var.sftpgo_task_role_arn) via the Fargate
+        # container credential endpoint, forwarded into the hook's env by
+        # docker/sftpgo-entrypoint.sh - no static keys needed here.
+        { name = "AWS_STAGING_BUCKET", value = var.staging_bucket_name },
+        { name = "AWS_REGION", value = var.aws_region },
       ]
 
       secrets = [
@@ -296,9 +310,14 @@ resource "aws_ecs_task_definition" "sftpgo" {
 
       linuxParameters = {
         capabilities = {
+          add  = []
           drop = ["ALL"]
         }
       }
+
+      mountPoints    = []
+      volumesFrom    = []
+      systemControls = []
 
       readonlyRootFilesystem = false
     },
@@ -320,9 +339,9 @@ resource "aws_ecs_service" "sftpgo" {
   enable_execute_command            = false
 
   network_configuration {
-    subnets          = var.subnet_ids
+    subnets          = length(var.sftpgo_subnet_ids) > 0 ? var.sftpgo_subnet_ids : var.subnet_ids
     security_groups  = [var.sftpgo_sg_id]
-    assign_public_ip = var.ecs_assign_public_ip
+    assign_public_ip = var.sftpgo_assign_public_ip
   }
 
   dynamic "service_registries" {
@@ -385,9 +404,15 @@ resource "aws_ecs_task_definition" "worker" {
 
       linuxParameters = {
         capabilities = {
+          add  = []
           drop = ["ALL"]
         }
       }
+
+      portMappings   = []
+      mountPoints    = []
+      volumesFrom    = []
+      systemControls = []
 
       readonlyRootFilesystem = true
     },
@@ -426,6 +451,142 @@ resource "aws_ecs_service" "worker" {
 }
 
 # ============================================================================
+# Upload API — minimal HTTP intake proxy behind an internet-facing ALB
+# ============================================================================
+
+resource "aws_cloudwatch_log_group" "upload_api" {
+  name              = var.log_group_names["upload_api"]
+  retention_in_days = 30
+  tags = {
+    Name        = var.log_group_names["upload_api"]
+    Environment = var.environment
+  }
+}
+
+resource "aws_ecs_task_definition" "upload_api" {
+  family                   = var.ecs_names["task_upload_api"]
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = var.upload_api_cpu
+  memory                   = var.upload_api_memory
+  execution_role_arn       = var.ecs_task_execution_role_arn
+  task_role_arn            = var.upload_api_task_role_arn
+
+  container_definitions = jsonencode([
+    {
+      name      = "upload-api"
+      image     = var.scanner_image
+      essential = true
+      command = [
+        "python", "-m", "uvicorn", "src.upload_api:app",
+        "--host", "0.0.0.0", "--port", "8000", "--no-access-log",
+      ]
+      portMappings = [
+        { containerPort = 8000, protocol = "tcp" }
+      ]
+      environment = [
+        { name = "STAGING_BUCKET", value = var.staging_bucket_name },
+        { name = "AWS_REGION", value = var.aws_region },
+      ]
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          "awslogs-group"         = aws_cloudwatch_log_group.upload_api.name
+          "awslogs-region"        = var.aws_region
+          "awslogs-stream-prefix" = "upload-api"
+        }
+      }
+      healthCheck = {
+        command     = ["CMD-SHELL", "curl -fsS http://localhost:8000/health || exit 1"]
+        interval    = 30
+        timeout     = 10
+        retries     = 3
+        startPeriod = 15
+      }
+    }
+  ])
+
+  tags = {
+    Name        = var.ecs_names["task_upload_api"]
+    Environment = var.environment
+  }
+}
+
+resource "aws_lb" "upload_api" {
+  name               = "capsa-upload-api-alb"
+  internal           = false
+  load_balancer_type = "application"
+  subnets            = var.alb_subnet_ids
+  security_groups    = [var.upload_api_alb_sg_id]
+
+  tags = {
+    Name        = "capsa-upload-api-alb"
+    Environment = var.environment
+  }
+}
+
+resource "aws_lb_target_group" "upload_api" {
+  name        = "capsa-upload-api-tg"
+  port        = 8000
+  protocol    = "HTTP"
+  vpc_id      = var.vpc_id
+  target_type = "ip"
+
+  health_check {
+    path                = "/health"
+    healthy_threshold   = 2
+    unhealthy_threshold = 3
+    interval            = 30
+    timeout             = 10
+  }
+
+  tags = {
+    Name        = "capsa-upload-api-tg"
+    Environment = var.environment
+  }
+}
+
+resource "aws_lb_listener" "upload_api" {
+  load_balancer_arn = aws_lb.upload_api.arn
+  port              = 80
+  protocol          = "HTTP"
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.upload_api.arn
+  }
+}
+
+resource "aws_ecs_service" "upload_api" {
+  name                              = var.ecs_names["service_upload_api"]
+  cluster                           = aws_ecs_cluster.main.id
+  task_definition                   = aws_ecs_task_definition.upload_api.arn
+  desired_count                     = 1
+  launch_type                       = "FARGATE"
+  health_check_grace_period_seconds = 60
+  enable_execute_command            = false
+
+  network_configuration {
+    subnets          = var.subnet_ids
+    security_groups  = [var.upload_api_service_sg_id]
+    assign_public_ip = false
+  }
+
+  load_balancer {
+    target_group_arn = aws_lb_target_group.upload_api.arn
+    container_name   = "upload-api"
+    container_port   = 8000
+  }
+
+  depends_on = [aws_lb_listener.upload_api]
+
+  tags = {
+    Name        = var.ecs_names["service_upload_api"]
+    Environment = var.environment
+  }
+}
+
+# ============================================================================
 # Outputs
 # ============================================================================
 
@@ -452,4 +613,9 @@ output "clamav_task_definition_arn" {
 output "sftpgo_task_definition_arn" {
   value       = aws_ecs_task_definition.sftpgo.arn
   description = "SFTPGo task definition ARN"
+}
+
+output "upload_api_url" {
+  value       = "http://${aws_lb.upload_api.dns_name}"
+  description = "Public HTTP URL for the upload-api ALB"
 }

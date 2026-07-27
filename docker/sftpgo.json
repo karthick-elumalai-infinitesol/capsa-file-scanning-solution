@@ -1,0 +1,21 @@
+{
+  "common": {
+    "actions": {
+      "execute_on": ["upload"],
+      "execute_sync": ["upload"],
+      "hook": "/usr/local/bin/s3_upload_hook.py"
+    }
+  },
+  "command": {
+    "timeout": 300,
+    "env": [
+      "AWS_STAGING_BUCKET=${AWS_STAGING_BUCKET}",
+      "AWS_REGION=${AWS_REGION}",
+      "AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}",
+      "AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}",
+      "AWS_SESSION_TOKEN=${AWS_SESSION_TOKEN}",
+      "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=${AWS_CONTAINER_CREDENTIALS_RELATIVE_URI}",
+      "AWS_CONTAINER_AUTHORIZATION_TOKEN=${AWS_CONTAINER_AUTHORIZATION_TOKEN}"
+    ]
+  }
+}

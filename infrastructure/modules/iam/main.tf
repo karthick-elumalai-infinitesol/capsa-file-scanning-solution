@@ -601,6 +601,66 @@ data "aws_iam_policy_document" "sftpgo" {
   }
 }
 
+# ============================================================================
+# Upload API ECS Task Role — HTTP intake proxy, writes only to incoming/ prefix
+# ============================================================================
+
+resource "aws_iam_role" "upload_api" {
+  name = var.role_names["upload_api"]
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Action    = "sts:AssumeRole"
+      Effect    = "Allow"
+      Principal = { Service = "ecs-tasks.amazonaws.com" }
+    }]
+  })
+  tags = {
+    Name        = var.role_names["upload_api"]
+    Environment = var.environment
+  }
+}
+
+resource "aws_iam_role_policy" "upload_api" {
+  name   = "${var.role_names["upload_api"]}-policy"
+  role   = aws_iam_role.upload_api.id
+  policy = data.aws_iam_policy_document.upload_api.json
+}
+
+data "aws_iam_policy_document" "upload_api" {
+  statement {
+    sid    = "S3StagingIncomingWrite"
+    effect = "Allow"
+    actions = [
+      "s3:PutObject",
+    ]
+    resources = [
+      "${var.staging_bucket_arn}/incoming/*",
+    ]
+  }
+
+  statement {
+    sid    = "KMSEncrypt"
+    effect = "Allow"
+    actions = [
+      "kms:Encrypt",
+      "kms:GenerateDataKey",
+      "kms:DescribeKey",
+    ]
+    resources = [var.staging_key_arn]
+  }
+
+  statement {
+    sid    = "CloudWatchLogs"
+    effect = "Allow"
+    actions = [
+      "logs:CreateLogStream",
+      "logs:PutLogEvents",
+    ]
+    resources = ["arn:aws:logs:${var.aws_region}:${var.aws_account_id}:*"]
+  }
+}
+
 resource "aws_iam_role_policy" "migration_team" {
   name = "capsa-migration-team-policy"
   role = aws_iam_role.migration_team.id

@@ -4,6 +4,7 @@ import io
 import json
 import os
 import subprocess
+import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime, timezone
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import boto3
+from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -18,9 +20,11 @@ from fastapi.templating import Jinja2Templates
 
 
 APP_ROOT = Path(__file__).resolve().parents[1]
-RESULTS_DIR = APP_ROOT / "scan_results"
+RESULTS_DIR = Path(os.getenv("DASHBOARD_RESULTS_DIR", str(APP_ROOT / "scan_results")))
 RESULTS_FILE = RESULTS_DIR / "performance_runs.json"
 SCRIPT_PATH = APP_ROOT / "scripts" / "performance_large_scan_aws.sh"
+
+load_dotenv(APP_ROOT / ".env")
 
 AWS_REGION = os.getenv("AWS_REGION", "us-east-2")
 AWS_ACCOUNT_ID = os.getenv("AWS_ACCOUNT_ID", "203733861310")
@@ -48,6 +52,21 @@ def _sftpgo_get(path: str) -> dict:
     req = urllib.request.Request(
         f"{SFTPGO_URL}{path}",
         headers={"Authorization": f"Bearer {token}"},
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode())
+
+
+def _sftpgo_post(path: str, body: dict) -> dict:
+    token = _sftpgo_token()
+    req = urllib.request.Request(
+        f"{SFTPGO_URL}{path}",
+        data=json.dumps(body).encode(),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
     )
     with urllib.request.urlopen(req, timeout=5) as resp:
         return json.loads(resp.read().decode())
@@ -182,9 +201,8 @@ def run_perf_script(run_id: str, file_count: int, file_size_mb: int, wait_timeou
 @app.get("/dashboard", response_class=HTMLResponse)
 def dashboard(request: Request):
     return templates.TemplateResponse(
-        request,
         "index.html",
-        {"aws_region": AWS_REGION, "aws_account_id": AWS_ACCOUNT_ID},
+        {"request": request, "aws_region": AWS_REGION, "aws_account_id": AWS_ACCOUNT_ID},
     )
 
 
@@ -238,6 +256,31 @@ def quarantine_files(max_items: int = 50):
                     "tags": tags,
                 })
         return JSONResponse({"files": files, "total": len(files)})
+    except Exception as exc:
+        return JSONResponse({"files": [], "total": 0, "error": str(exc)})
+
+
+@app.get("/api/aws/file-scans")
+def file_scans(max_items: int = 100):
+    try:
+        files = []
+        for zone, bucket_name in [("clean", CLEAN_BUCKET), ("quarantine", QUARANTINE_BUCKET)]:
+            if not bucket_name:
+                continue
+            paginator = s3_client.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=bucket_name, PaginationConfig={"MaxItems": max_items}):
+                for obj in page.get("Contents", []):
+                    tags_resp = s3_client.get_object_tagging(Bucket=bucket_name, Key=obj["Key"])
+                    tags = {t["Key"]: t["Value"] for t in tags_resp.get("TagSet", [])}
+                    files.append({
+                        "key": obj["Key"],
+                        "bucket": zone,
+                        "size": obj["Size"],
+                        "last_modified": str(obj["LastModified"]),
+                        "tags": tags,
+                    })
+        files.sort(key=lambda f: f["last_modified"], reverse=True)
+        return JSONResponse({"files": files[:max_items], "total": len(files)})
     except Exception as exc:
         return JSONResponse({"files": [], "total": 0, "error": str(exc)})
 
@@ -299,6 +342,28 @@ def sftp_users():
         return JSONResponse({"users": users})
     except Exception as exc:
         return JSONResponse({"users": [], "error": str(exc)})
+
+
+@app.post("/api/sftp/users")
+def create_sftp_user(payload: Dict[str, Any]):
+    username = payload.get("username")
+    password = payload.get("password")
+    if not username or not password:
+        return JSONResponse({"error": "username and password are required"}, status_code=400)
+    body = {
+        "username": username,
+        "password": password,
+        "status": 1,
+        "home_dir": f"/srv/sftpgo/data/{username}",
+        "permissions": {"/": ["*"]},
+    }
+    try:
+        user = _sftpgo_post("/api/v2/users", body)
+        return JSONResponse({"created": True, "username": user.get("username")})
+    except urllib.error.HTTPError as exc:
+        return JSONResponse({"created": False, "error": exc.read().decode()}, status_code=exc.code)
+    except Exception as exc:
+        return JSONResponse({"created": False, "error": str(exc)}, status_code=500)
 
 
 @app.get("/api/report/csv")

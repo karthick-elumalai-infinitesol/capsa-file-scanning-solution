@@ -72,3 +72,13 @@ output "sftpgo_admin_secret_arn" {
   value       = module.security.sftpgo_admin_secret_arn
   description = "ARN of SFTPGo admin password in Secrets Manager"
 }
+
+output "upload_api_url" {
+  value       = module.ecs.upload_api_url
+  description = "Public HTTP URL for file uploads (POST /upload)"
+}
+
+output "dashboard_url" {
+  value       = module.dashboard.dashboard_url
+  description = "Public HTTPS URL for the CAPSA dashboard"
+}

@@ -9,6 +9,23 @@ data "archive_file" "scan_trigger_code" {
   output_path = "${path.module}/scan_trigger_code.zip"
 }
 
+locals {
+  # Windows paths start with a drive letter + colon (e.g. "C:/..."); Unix paths start with "/".
+  is_windows = substr(path.cwd, 1, 1) == ":"
+
+  redis_layer_build_command_windows = <<-EOT
+    New-Item -ItemType Directory -Force -Path "${path.module}/redis_layer/python" | Out-Null
+    py -3 -m pip install --quiet --no-cache-dir -r "${path.module}/../../../lambda_functions/scan_trigger/requirements.txt" --target "${path.module}/redis_layer/python"
+  EOT
+
+  redis_layer_build_command_unix = <<-EOT
+    mkdir -p ${path.module}/redis_layer/python && \
+    python3 -m pip install --quiet --no-cache-dir \
+      -r ${path.module}/../../../lambda_functions/scan_trigger/requirements.txt \
+      --target ${path.module}/redis_layer/python
+  EOT
+}
+
 # Build Lambda layer with redis-py dependency
 resource "null_resource" "redis_layer_build" {
   triggers = {
@@ -16,12 +33,8 @@ resource "null_resource" "redis_layer_build" {
   }
 
   provisioner "local-exec" {
-    command = <<-EOT
-      mkdir -p ${path.module}/redis_layer/python && \
-      python3 -m pip install --quiet --no-cache-dir \
-        -r ${path.module}/../../../lambda_functions/scan_trigger/requirements.txt \
-        --target ${path.module}/redis_layer/python
-    EOT
+    interpreter = local.is_windows ? ["PowerShell", "-Command"] : ["/bin/sh", "-c"]
+    command     = local.is_windows ? local.redis_layer_build_command_windows : local.redis_layer_build_command_unix
   }
 }
 
@@ -50,6 +63,7 @@ resource "aws_lambda_function" "scan_trigger" {
   memory_size      = var.lambda_memory
   source_code_hash = data.archive_file.scan_trigger_code.output_base64sha256
   layers           = [aws_lambda_layer_version.redis.arn]
+  kms_key_arn      = var.staging_key_arn
 
   environment {
     variables = {

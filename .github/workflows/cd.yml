@@ -1,0 +1,427 @@
+name: CD Pipeline
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Deployment environment'
+        required: true
+        default: 'staging'
+        type: choice
+        options:
+          - staging
+          - production
+      deploy_infrastructure:
+        description: 'Deploy infrastructure (Terraform)'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  AWS_REGION: ${{ secrets.AWS_DEFAULT_REGION }}
+  ECR_REPOSITORY: capsa-scanner
+  ECR_REPOSITORY_DASHBOARD: capsa-dashboard
+  ECS_SERVICE: capsa-scanner
+  ECS_CLUSTER: capsa-cluster
+  CONTAINER_NAME: capsa-scanner
+  DASHBOARD_CONTAINER_NAME: capsa-dashboard
+
+jobs:
+  build-and-push:
+    name: Build & Push Docker Images
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    permissions:
+      id-token: write
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Extract metadata for scanner
+        id: meta-scanner
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push scanner image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: true
+          tags: ${{ steps.meta-scanner.outputs.tags }}
+          labels: ${{ steps.meta-scanner.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Extract metadata for dashboard
+        id: meta-dashboard
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY_DASHBOARD }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push dashboard image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./dashboard_ui
+          file: docker/Dockerfile
+          push: true
+          tags: ${{ steps.meta-dashboard.outputs.tags }}
+          labels: ${{ steps.meta-dashboard.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Output image digests
+        run: |
+          echo "Scanner image: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.meta-scanner.outputs.tags }}"
+          echo "Dashboard image: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY_DASHBOARD }}:${{ steps.meta-dashboard.outputs.tags }}"
+
+  deploy-infrastructure:
+    name: Deploy Infrastructure (Terraform)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy_infrastructure == 'true'
+    environment: ${{ github.event.inputs.environment }}
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.8.0'
+
+      - name: Terraform Format Check
+        run: |
+          cd infrastructure
+          terraform fmt -check -recursive -diff
+
+      - name: Terraform Init
+        run: |
+          cd infrastructure
+          terraform init -upgrade
+
+      - name: Terraform Validate
+        run: |
+          cd infrastructure
+          terraform validate
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          cd infrastructure
+          terraform plan -out=tfplan -input=false
+        env:
+          TF_VAR_environment: ${{ github.event.inputs.environment }}
+          TF_VAR_sftpgo_admin_password: ${{ secrets.SFTPGO_ADMIN_PASSWORD }}
+          TF_VAR_jira_api_token: ${{ secrets.JIRA_API_TOKEN }}
+          TF_VAR_defectdojo_api_key: ${{ secrets.DEFECTDOJO_API_KEY }}
+
+      - name: Terraform Apply
+        if: github.event.inputs.environment == 'staging' || github.event.inputs.environment == 'production'
+        run: |
+          cd infrastructure
+          terraform apply -no-color tfplan
+        env:
+          TF_VAR_environment: ${{ github.event.inputs.environment }}
+          TF_VAR_sftpgo_admin_password: ${{ secrets.SFTPGO_ADMIN_PASSWORD }}
+          TF_VAR_jira_api_token: ${{ secrets.JIRA_API_TOKEN }}
+          TF_VAR_defectdojo_api_key: ${{ secrets.DEFECTDOJO_API_KEY }}
+
+      - name: Output Terraform outputs
+        run: |
+          cd infrastructure
+          terraform output -json
+
+  deploy-ecs:
+    name: Deploy to ECS
+    runs-on: ubuntu-latest
+    needs: [build-and-push]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    environment: ${{ github.event.inputs.environment || 'staging' }}
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Download task definition
+        run: |
+          aws ecs describe-task-definition --task-definition ${{ env.ECS_SERVICE }} --query taskDefinition > task-definition.json
+
+      - name: Update task definition with new image
+        id: task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.CONTAINER_NAME }}
+          image: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
+
+      - name: Deploy to ECS
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v1
+        with:
+          task-definition: ${{ steps.task-def.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
+
+      - name: Deploy Dashboard to ECS
+        run: |
+          # Update dashboard task definition
+          aws ecs describe-task-definition --task-definition capsa-dashboard --query taskDefinition > dashboard-task-definition.json
+          
+          # Update image in task definition
+          cat dashboard-task-definition.json | jq '.containerDefinitions[0].image = "${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY_DASHBOARD }}:latest"' > updated-dashboard-task-definition.json
+          
+          # Register new task definition
+          NEW_TASK_DEF=$(aws ecs register-task-definition --cli-input-json file://updated-dashboard-task-definition.json --query 'taskDefinition.taskDefinitionArn' --output text)
+          
+          # Update service
+          aws ecs update-service --cluster ${{ env.ECS_CLUSTER }} --service capsa-dashboard --task-definition $NEW_TASK_DEF --force-new-deployment
+          
+          # Wait for deployment
+          aws ecs wait services-stable --cluster ${{ env.ECS_CLUSTER }} --services capsa-dashboard
+
+  deploy-lambda:
+    name: Deploy Lambda Functions
+    runs-on: ubuntu-latest
+    needs: [build-and-push]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    environment: ${{ github.event.inputs.environment || 'staging' }}
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install awscli
+
+      - name: Build Lambda deployment packages
+        run: |
+          mkdir -p dist/lambda
+          
+          for func in lambda_functions/*/; do
+            func_name=$(basename "$func")
+            echo "Building $func_name..."
+            
+            # Create deployment package
+            cd "$func"
+            zip -r "../../dist/lambda/${func_name}.zip" . -x "*.pyc" "__pycache__/*" "tests/*" "*.md"
+            cd ../..
+          done
+
+      - name: Deploy Lambda functions
+        run: |
+          for zip_file in dist/lambda/*.zip; do
+            func_name=$(basename "$zip_file" .zip)
+            echo "Deploying $func_name..."
+            
+            aws lambda update-function-code \
+              --function-name "capsa-${func_name}-${{ github.event.inputs.environment || 'staging' }}" \
+              --zip-file "fileb://$zip_file" \
+              --publish || echo "Function $func_name may not exist yet, skipping..."
+          done
+
+  deploy-dashboard-lambda:
+    name: Deploy Dashboard Lambda
+    runs-on: ubuntu-latest
+    needs: [build-and-push]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    environment: ${{ github.event.inputs.environment || 'staging' }}
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r dashboard_ui/requirements-lambda.txt -t dashboard_ui/package/
+          cp -r dashboard_ui/app.py dashboard_ui/templates dashboard_ui/static dashboard_ui/package/
+
+      - name: Package Dashboard Lambda
+        run: |
+          cd dashboard_ui/package
+          zip -r ../../dist/dashboard-lambda.zip .
+          cd ../..
+
+      - name: Deploy Dashboard Lambda
+        run: |
+          aws lambda update-function-code \
+            --function-name "capsa-dashboard-${{ github.event.inputs.environment || 'staging' }}" \
+            --zip-file "fileb://dist/dashboard-lambda.zip" \
+            --publish
+
+  smoke-tests:
+    name: Smoke Tests
+    runs-on: ubuntu-latest
+    needs: [deploy-ecs, deploy-lambda, deploy-dashboard-lambda]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    environment: ${{ github.event.inputs.environment || 'staging' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Wait for ECS service stability
+        run: |
+          aws ecs wait services-stable --cluster ${{ env.ECS_CLUSTER }} --services ${{ env.ECS_SERVICE }} capsa-dashboard
+
+      - name: Run health checks
+        run: |
+          # Get ALB DNS name
+          ALB_DNS=$(aws elbv2 describe-load-balancers --names capsa-alb --query 'LoadBalancers[0].DNSName' --output text)
+          
+          # Health check scanner API
+          echo "Checking scanner API health..."
+          for i in {1..30}; do
+            if curl -f "http://$ALB_DNS/health" > /dev/null 2>&1; then
+              echo "Scanner API is healthy"
+              break
+            fi
+            echo "Waiting for scanner API... ($i/30)"
+            sleep 10
+          done
+          
+          # Health check dashboard
+          echo "Checking dashboard health..."
+          for i in {1..30}; do
+            if curl -f "http://$ALB_DNS/dashboard/health" > /dev/null 2>&1; then
+              echo "Dashboard is healthy"
+              break
+            fi
+            echo "Waiting for dashboard... ($i/30)"
+            sleep 10
+          done
+
+      - name: Run integration smoke tests
+        run: |
+          ALB_DNS=$(aws elbv2 describe-load-balancers --names capsa-alb --query 'LoadBalancers[0].DNSName' --output text)
+          
+          # Test scan trigger
+          echo "Testing scan trigger..."
+          curl -X POST "http://$ALB_DNS/api/scan" \
+            -H "Content-Type: application/json" \
+            -d '{"bucket": "test-bucket", "prefix": "test/"}' \
+            -w "\nHTTP Status: %{http_code}\n" || true
+          
+          # Test results endpoint
+          echo "Testing results endpoint..."
+          curl -f "http://$ALB_DNS/api/results" -w "\nHTTP Status: %{http_code}\n" || true
+
+  notify-success:
+    name: Notify Success
+    needs: [build-and-push, deploy-ecs, deploy-lambda, deploy-dashboard-lambda, smoke-tests]
+    if: success() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send success notification
+        run: |
+          echo "✅ CD Pipeline completed successfully!"
+          echo "Environment: ${{ github.event.inputs.environment || 'staging' }}"
+          echo "Commit: ${{ github.sha }}"
+          echo "Branch: ${{ github.ref_name }}"
+          # Add Slack/Teams/Email notification here
+
+  notify-failure:
+    name: Notify Failure
+    needs: [build-and-push, deploy-ecs, deploy-lambda, deploy-dashboard-lambda, smoke-tests]
+    if: failure() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send failure notification
+        run: |
+          echo "❌ CD Pipeline failed!"
+          echo "Environment: ${{ github.event.inputs.environment || 'staging' }}"
+          echo "Commit: ${{ github.sha }}"
+          echo "Branch: ${{ github.ref_name }}"
+          # Add Slack/Teams/Email notification here

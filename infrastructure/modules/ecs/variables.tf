@@ -41,7 +41,7 @@ variable "ecs_task_role_arn" {
 variable "clamav_image" {
   description = "ClamAV Docker image"
   type        = string
-    default     = "203733861310.dkr.ecr.us-east-2.amazonaws.com/capsa/clamav:1.5.2-debian13-slim-amd64"
+  default     = "203733861310.dkr.ecr.us-east-2.amazonaws.com/capsa/clamav:1.5.2-debian13-slim-amd64"
 }
 
 variable "scanner_image" {
@@ -53,7 +53,7 @@ variable "scanner_image" {
 variable "redis_image" {
   description = "Redis Docker image"
   type        = string
-    default     = "203733861310.dkr.ecr.us-east-2.amazonaws.com/capsa/redis:7-alpine-amd64"
+  default     = "203733861310.dkr.ecr.us-east-2.amazonaws.com/capsa/redis:7-alpine-amd64"
 }
 
 variable "clamav_port" {
@@ -147,9 +147,15 @@ variable "routing_function_name" {
 # ── SFTPGo Variables ─────────────────────────────────────────────────────
 
 variable "sftpgo_image" {
-  description = "SFTPGo Docker image"
+  description = <<-EOT
+    SFTPGo Docker image. Must be built from docker/Dockerfile.sftpgo (not a
+    vanilla drakkan/sftpgo image) - that build bakes in the s3_upload_hook.py
+    post-upload hook and sftpgo.json/sftpgo-entrypoint.sh that push uploads to
+    AWS_STAGING_BUCKET via the task role. A vanilla image will accept SFTP
+    uploads but never forward them to S3.
+  EOT
   type        = string
-    default     = "203733861310.dkr.ecr.us-east-2.amazonaws.com/capsa/sftpgo:v2.7.4-amd64"
+  default     = "203733861310.dkr.ecr.us-east-2.amazonaws.com/capsa/sftpgo:v2.7.4-amd64"
 }
 
 variable "sftpgo_port" {
@@ -201,4 +207,60 @@ variable "aws_account_id" {
   description = "AWS account ID for secrets manager ARN"
   type        = string
   default     = ""
+}
+
+# ── Upload API Variables ─────────────────────────────────────────────────
+
+variable "vpc_id" {
+  description = "VPC ID (for upload-api ALB target group)"
+  type        = string
+  default     = ""
+}
+
+variable "sftpgo_subnet_ids" {
+  description = "Public subnets for SFTPGo (direct public IP requires an IGW route)"
+  type        = list(string)
+  default     = []
+}
+
+variable "sftpgo_assign_public_ip" {
+  description = "Assign a public IP directly to the SFTPGo task"
+  type        = bool
+  default     = true
+}
+
+variable "alb_subnet_ids" {
+  description = "Public subnets for the upload-api internet-facing ALB"
+  type        = list(string)
+  default     = []
+}
+
+variable "upload_api_alb_sg_id" {
+  description = "Security group ID for the upload-api ALB"
+  type        = string
+  default     = ""
+}
+
+variable "upload_api_service_sg_id" {
+  description = "Security group ID for the upload-api ECS service"
+  type        = string
+  default     = ""
+}
+
+variable "upload_api_task_role_arn" {
+  description = "ARN of upload-api ECS task role (S3 incoming/ prefix only)"
+  type        = string
+  default     = ""
+}
+
+variable "upload_api_cpu" {
+  description = "Upload API CPU units"
+  type        = number
+  default     = 256
+}
+
+variable "upload_api_memory" {
+  description = "Upload API memory MB"
+  type        = number
+  default     = 512
 }

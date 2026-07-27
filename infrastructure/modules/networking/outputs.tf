@@ -73,6 +73,16 @@ output "s3_vpc_endpoint_id" {
   description = "S3 Gateway VPC endpoint ID"
 }
 
+output "upload_api_alb_sg_id" {
+  value       = aws_security_group.upload_api_alb.id
+  description = "Security group ID for upload-api ALB"
+}
+
+output "upload_api_service_sg_id" {
+  value       = aws_security_group.upload_api_service.id
+  description = "Security group ID for upload-api ECS service"
+}
+
 output "interface_vpc_endpoint_ids" {
   value       = { for name, endpoint in aws_vpc_endpoint.interface : name => endpoint.id }
   description = "Interface VPC endpoint IDs by AWS service name"

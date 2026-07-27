@@ -34,18 +34,23 @@ resource "aws_security_group" "clamav_service" {
   description = "Security group for ClamAV ECS service"
   vpc_id      = local.vpc_id
 
-  egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
-    description = "All outbound traffic"
-  }
-
   tags = {
     Name        = "capsa-clamav-service-sg"
     Environment = var.environment
   }
+}
+
+# All rules for this SG are managed via standalone aws_security_group_rule
+# resources (not inline) so they don't conflict with the cross-referencing
+# rules below that must be standalone to break circular SG dependencies.
+resource "aws_security_group_rule" "clamav_egress_all" {
+  type              = "egress"
+  from_port         = 0
+  to_port           = 0
+  protocol          = "-1"
+  cidr_blocks       = ["0.0.0.0/0"]
+  security_group_id = aws_security_group.clamav_service.id
+  description       = "All outbound traffic"
 }
 
 resource "aws_security_group" "lambda_to_clamav" {
@@ -100,31 +105,65 @@ resource "aws_security_group_rule" "lambda_redis_egress" {
   description              = "Outbound to Redis service"
 }
 
+resource "aws_security_group_rule" "lambda_sftpgo_egress" {
+  type                     = "egress"
+  from_port                = 8080
+  to_port                  = 8080
+  protocol                 = "tcp"
+  source_security_group_id = aws_security_group.sftpgo_service.id
+  security_group_id        = aws_security_group.lambda_to_clamav.id
+  description              = "Outbound to SFTPGo REST API"
+}
+
+resource "aws_security_group_rule" "sftpgo_ingress_from_lambda" {
+  type                     = "ingress"
+  from_port                = 8080
+  to_port                  = 8080
+  protocol                 = "tcp"
+  source_security_group_id = aws_security_group.lambda_to_clamav.id
+  security_group_id        = aws_security_group.sftpgo_service.id
+  description              = "SFTPGo REST API from Lambda SG"
+}
+
 resource "aws_security_group" "redis_service" {
   name_prefix = "capsa-redis-sg-"
   description = "Security group for Redis in ECS"
   vpc_id      = local.vpc_id
 
-  ingress {
-    from_port       = 6379
-    to_port         = 6379
-    protocol        = "tcp"
-    security_groups = [aws_security_group.lambda_to_clamav.id, aws_security_group.clamav_service.id]
-    description     = "Redis from Lambda and ECS worker SGs"
-  }
-
-  egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
-    description = "All outbound traffic"
-  }
-
   tags = {
     Name        = "capsa-redis-service-sg"
     Environment = var.environment
   }
+}
+
+resource "aws_security_group_rule" "redis_ingress_from_lambda" {
+  type                     = "ingress"
+  from_port                = 6379
+  to_port                  = 6379
+  protocol                 = "tcp"
+  source_security_group_id = aws_security_group.lambda_to_clamav.id
+  security_group_id        = aws_security_group.redis_service.id
+  description              = "Redis from Lambda SG"
+}
+
+resource "aws_security_group_rule" "redis_ingress_from_worker" {
+  type                     = "ingress"
+  from_port                = 6379
+  to_port                  = 6379
+  protocol                 = "tcp"
+  source_security_group_id = aws_security_group.clamav_service.id
+  security_group_id        = aws_security_group.redis_service.id
+  description              = "Redis from ECS worker SG"
+}
+
+resource "aws_security_group_rule" "redis_egress_all" {
+  type              = "egress"
+  from_port         = 0
+  to_port           = 0
+  protocol          = "-1"
+  cidr_blocks       = ["0.0.0.0/0"]
+  security_group_id = aws_security_group.redis_service.id
+  description       = "All outbound traffic"
 }
 
 # ── Private AWS Service Access (VPC Endpoints) ──────────────────────────────
@@ -323,34 +362,43 @@ resource "aws_security_group" "sftpgo_service" {
   description = "Security group for SFTPGo ECS service"
   vpc_id      = local.vpc_id
 
-  ingress {
-    from_port   = var.sftpgo_port
-    to_port     = var.sftpgo_port
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
-    description = "SFTP from internet"
-  }
-
-  ingress {
-    from_port   = 8080
-    to_port     = 8080
-    protocol    = "tcp"
-    cidr_blocks = var.vpc_id == "" ? ["0.0.0.0/0"] : []
-    description = "SFTPGo REST API (internal only in production)"
-  }
-
-  egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
-    description = "All outbound traffic"
-  }
-
   tags = {
     Name        = "capsa-sftpgo-service-sg"
     Environment = var.environment
   }
+}
+
+resource "aws_security_group_rule" "sftpgo_ingress_sftp" {
+  type              = "ingress"
+  from_port         = var.sftpgo_port
+  to_port           = var.sftpgo_port
+  protocol          = "tcp"
+  cidr_blocks       = ["0.0.0.0/0"]
+  security_group_id = aws_security_group.sftpgo_service.id
+  description       = "SFTP from internet"
+}
+
+# Only exposed publicly outside the dedicated VPC (dev/default-VPC mode);
+# in production this is reached internally, so no rule is created at all.
+resource "aws_security_group_rule" "sftpgo_ingress_rest_api" {
+  count             = var.vpc_id == "" ? 1 : 0
+  type              = "ingress"
+  from_port         = 8080
+  to_port           = 8080
+  protocol          = "tcp"
+  cidr_blocks       = ["0.0.0.0/0"]
+  security_group_id = aws_security_group.sftpgo_service.id
+  description       = "SFTPGo REST API (internal only in production)"
+}
+
+resource "aws_security_group_rule" "sftpgo_egress_all" {
+  type              = "egress"
+  from_port         = 0
+  to_port           = 0
+  protocol          = "-1"
+  cidr_blocks       = ["0.0.0.0/0"]
+  security_group_id = aws_security_group.sftpgo_service.id
+  description       = "All outbound traffic"
 }
 
 resource "aws_service_discovery_service" "sftpgo" {
@@ -370,6 +418,68 @@ resource "aws_service_discovery_service" "sftpgo" {
   health_check_custom_config {
     failure_threshold = 1
   }
+}
+
+resource "aws_security_group" "upload_api_alb" {
+  name_prefix = "capsa-upload-api-alb-sg-"
+  description = "Security group for upload-api internet-facing ALB"
+  vpc_id      = local.vpc_id
+
+  tags = {
+    Name        = "capsa-upload-api-alb-sg"
+    Environment = var.environment
+  }
+}
+
+resource "aws_security_group_rule" "upload_api_alb_ingress_http" {
+  type              = "ingress"
+  from_port         = 80
+  to_port           = 80
+  protocol          = "tcp"
+  cidr_blocks       = ["0.0.0.0/0"]
+  security_group_id = aws_security_group.upload_api_alb.id
+  description       = "HTTP from internet"
+}
+
+resource "aws_security_group_rule" "upload_api_alb_egress_all" {
+  type              = "egress"
+  from_port         = 0
+  to_port           = 0
+  protocol          = "-1"
+  cidr_blocks       = ["0.0.0.0/0"]
+  security_group_id = aws_security_group.upload_api_alb.id
+  description       = "All outbound traffic"
+}
+
+resource "aws_security_group" "upload_api_service" {
+  name_prefix = "capsa-upload-api-svc-sg-"
+  description = "Security group for upload-api ECS service"
+  vpc_id      = local.vpc_id
+
+  tags = {
+    Name        = "capsa-upload-api-service-sg"
+    Environment = var.environment
+  }
+}
+
+resource "aws_security_group_rule" "upload_api_service_ingress_from_alb" {
+  type                     = "ingress"
+  from_port                = 8000
+  to_port                  = 8000
+  protocol                 = "tcp"
+  source_security_group_id = aws_security_group.upload_api_alb.id
+  security_group_id        = aws_security_group.upload_api_service.id
+  description              = "HTTP from upload-api ALB"
+}
+
+resource "aws_security_group_rule" "upload_api_service_egress_all" {
+  type              = "egress"
+  from_port         = 0
+  to_port           = 0
+  protocol          = "-1"
+  cidr_blocks       = ["0.0.0.0/0"]
+  security_group_id = aws_security_group.upload_api_service.id
+  description       = "All outbound traffic"
 }
 
 resource "aws_service_discovery_service" "clamav" {
