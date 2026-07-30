@@ -40,3 +40,8 @@ report_schedule_weekly = "cron(0 2 ? * SUN *)"
 
 # Redis URL (for scan_trigger Lambda → ECS Redis)
 redis_url = "redis://redis.capsa.internal:6379/0"
+
+# Dashboard login
+dashboard_username           = "your-dashboard-username"
+dashboard_password           = "your-dashboard-password"
+dashboard_session_secret_key = "generate-with: python -c \"import secrets; print(secrets.token_hex(32))\""

@@ -44,10 +44,10 @@ resource "aws_s3_bucket_public_access_block" "staging" {
 resource "aws_s3_bucket_lifecycle_configuration" "staging" {
   bucket = aws_s3_bucket.staging.id
   rule {
-    id     = "expire-after-30-days"
+    id     = "expire-after-7-days"
     status = "Enabled"
     expiration {
-      days = 30
+      days = 7
     }
     filter {}
   }
@@ -57,6 +57,7 @@ resource "aws_s3_bucket_logging" "staging" {
   bucket        = aws_s3_bucket.staging.id
   target_bucket = var.bucket_names["logging"]
   target_prefix = "s3-access/staging/"
+  depends_on    = [aws_s3_bucket.logging]
 }
 
 resource "aws_s3_bucket_policy" "staging" {
@@ -121,10 +122,23 @@ resource "aws_s3_bucket_public_access_block" "clean" {
   restrict_public_buckets = true
 }
 
+resource "aws_s3_bucket_lifecycle_configuration" "clean" {
+  bucket = aws_s3_bucket.clean.id
+  rule {
+    id     = "expire-after-7-days"
+    status = "Enabled"
+    expiration {
+      days = 7
+    }
+    filter {}
+  }
+}
+
 resource "aws_s3_bucket_logging" "clean" {
   bucket        = aws_s3_bucket.clean.id
   target_bucket = var.bucket_names["logging"]
   target_prefix = "s3-access/clean/"
+  depends_on    = [aws_s3_bucket.logging]
 }
 
 # ── Quarantine Bucket ─────────────────────────────────────────────────────
@@ -190,6 +204,7 @@ resource "aws_s3_bucket_logging" "quarantine" {
   bucket        = aws_s3_bucket.quarantine.id
   target_bucket = var.bucket_names["logging"]
   target_prefix = "s3-access/quarantine/"
+  depends_on    = [aws_s3_bucket.logging]
 }
 
 resource "aws_s3_bucket_policy" "quarantine" {
@@ -275,6 +290,7 @@ resource "aws_s3_bucket_logging" "reports" {
   bucket        = aws_s3_bucket.reports.id
   target_bucket = var.bucket_names["logging"]
   target_prefix = "s3-access/reports/"
+  depends_on    = [aws_s3_bucket.logging]
 }
 
 # ── Logging Bucket ────────────────────────────────────────────────────────

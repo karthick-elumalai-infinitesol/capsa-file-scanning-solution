@@ -33,7 +33,6 @@ resource "aws_sns_topic_policy" "security_alerts" {
           Service = [
             "lambda.amazonaws.com",
             "guardduty.amazonaws.com",
-            "cloudtrail.amazonaws.com",
           ]
         }
         Action   = "sns:Publish"
@@ -176,7 +175,6 @@ resource "aws_cloudtrail" "main" {
   include_global_service_events = true
   is_multi_region_trail         = true
   enable_log_file_validation    = true
-  sns_topic_name                = aws_sns_topic.security_alerts.name
 
   depends_on = [module.s3]
 
@@ -192,6 +190,13 @@ resource "aws_sns_topic_subscription" "security_alerts_email" {
   topic_arn = aws_sns_topic.security_alerts.arn
   protocol  = "email"
   endpoint  = var.alert_email
+}
+
+resource "aws_sns_topic_subscription" "security_alerts_email_additional" {
+  for_each  = toset(var.additional_alert_emails)
+  topic_arn = aws_sns_topic.security_alerts.arn
+  protocol  = "email"
+  endpoint  = each.value
 }
 
 # ── ECS (ClamAV + Redis + Queue Worker + SFTPGo) ─────────────────────────
@@ -211,6 +216,8 @@ module "ecs" {
   clamav_port                    = var.clamav_port
   clamav_cpu                     = var.clamav_cpu
   clamav_memory                  = var.clamav_memory
+  worker_cpu                     = var.worker_cpu
+  worker_memory                  = var.worker_memory
   ecs_assign_public_ip           = var.ecs_assign_public_ip
   service_discovery_namespace_id = module.networking.service_discovery_namespace_id
   service_discovery_redis_id     = module.networking.service_discovery_redis_id
@@ -258,6 +265,10 @@ module "dashboard" {
   quarantine_bucket_arn = module.s3.quarantine_bucket_arn
   sftpgo_dns_name       = module.networking.sftpgo_dns_name
   sftpgo_admin_password = var.sftpgo_admin_password
+
+  dashboard_username            = var.dashboard_username
+  dashboard_password            = var.dashboard_password
+  dashboard_session_secret_key  = var.dashboard_session_secret_key
 }
 
 # ── Monitoring (Alarms, EventBridge) ─────────────────────────────────────

@@ -221,6 +221,16 @@ resource "aws_security_group_rule" "vpc_endpoints_ingress_from_sftpgo" {
   description              = "HTTPS from SFTPGo ECS task to AWS PrivateLink endpoints"
 }
 
+resource "aws_security_group_rule" "vpc_endpoints_ingress_from_upload_api" {
+  type                     = "ingress"
+  from_port                = 443
+  to_port                  = 443
+  protocol                 = "tcp"
+  source_security_group_id = aws_security_group.upload_api_service.id
+  security_group_id        = aws_security_group.vpc_endpoints.id
+  description              = "HTTPS from upload-api ECS task to AWS PrivateLink endpoints"
+}
+
 resource "aws_security_group_rule" "redis_endpoint_https_egress" {
   type                     = "egress"
   from_port                = 443

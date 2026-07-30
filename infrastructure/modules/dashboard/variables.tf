@@ -63,3 +63,21 @@ variable "sftpgo_admin_password" {
   type        = string
   sensitive   = true
 }
+
+variable "dashboard_username" {
+  description = "Login username for the operations dashboard"
+  type        = string
+  sensitive   = true
+}
+
+variable "dashboard_password" {
+  description = "Login password for the operations dashboard"
+  type        = string
+  sensitive   = true
+}
+
+variable "dashboard_session_secret_key" {
+  description = "Secret key used to sign the dashboard's session cookie"
+  type        = string
+  sensitive   = true
+}

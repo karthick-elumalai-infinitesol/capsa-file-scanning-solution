@@ -11,7 +11,8 @@ jira_api_token   = "placeholder-token"
 jira_project_key = "SEC"
 
 # Alerting
-alert_email       = "test-alerts@example.com"
+alert_email       = "karthickelumalai.2020@gmail.com"
+additional_alert_emails = ["tamilselvan@infinitesol.com", "kelumalai@infinitesol.com"]
 slack_webhook_url = ""
 
 # ClamAV ECS Fargate
@@ -19,6 +20,12 @@ clamav_image  = "203733861310.dkr.ecr.us-east-2.amazonaws.com/capsa/clamav:1.5.2
 clamav_port   = 3310
 clamav_cpu    = 1024
 clamav_memory = 2048
+
+# Queue worker ECS Fargate — concurrent_scanner.py reads whole files into
+# memory to hash + scan them, so this must comfortably exceed the largest
+# file partners actually upload (default 1024MB OOM-killed on a 2GB file).
+worker_cpu    = 2048
+worker_memory = 8192
 
 # Lambda
 lambda_timeout = 300
@@ -47,3 +54,8 @@ sftpgo_admin_password = "change-me-in-production"
 # Public subnets (IGW-routed) — capsa-prod-public-rt (rtb-0de362215abb8562a)
 # Used for the SFTPGo direct public IP and the upload-api ALB
 public_subnet_ids = ["subnet-0d81da973011b3662", "subnet-089657d3b937ecbdc"]
+
+# Dashboard login
+dashboard_username           = "Infinitesol"
+dashboard_password           = "Infinitesol@2026"
+dashboard_session_secret_key = "5f3c82c8e44e19bf613a56340bfb079d825162e3eddc0218359023ca7c367dc2"

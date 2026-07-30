@@ -39,6 +39,12 @@ variable "alert_email" {
   type        = string
 }
 
+variable "additional_alert_emails" {
+  description = "Additional email addresses to subscribe to security alerts (beyond alert_email)"
+  type        = list(string)
+  default     = []
+}
+
 variable "slack_webhook_url" {
   description = "Slack webhook URL for alerts (optional)"
   type        = string
@@ -68,6 +74,18 @@ variable "clamav_memory" {
   description = "Memory MB for ClamAV ECS task"
   type        = number
   default     = 2048
+}
+
+variable "worker_cpu" {
+  description = "CPU units for queue-worker ECS task"
+  type        = number
+  default     = 512
+}
+
+variable "worker_memory" {
+  description = "Memory MB for queue-worker ECS task (concurrent_scanner reads whole files into memory, so this must exceed the largest expected file size with headroom)"
+  type        = number
+  default     = 1024
 }
 
 variable "lambda_timeout" {
@@ -152,4 +170,22 @@ variable "public_subnet_ids" {
   description = "Public subnets (IGW-routed) for the SFTPGo direct public IP and the upload-api ALB"
   type        = list(string)
   default     = []
+}
+
+variable "dashboard_username" {
+  description = "Login username for the operations dashboard"
+  type        = string
+  sensitive   = true
+}
+
+variable "dashboard_password" {
+  description = "Login password for the operations dashboard"
+  type        = string
+  sensitive   = true
+}
+
+variable "dashboard_session_secret_key" {
+  description = "Secret key used to sign the dashboard's session cookie"
+  type        = string
+  sensitive   = true
 }

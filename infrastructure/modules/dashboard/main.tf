@@ -136,6 +136,9 @@ resource "aws_lambda_function" "dashboard" {
       SFTPGO_ADMIN_USER     = "admin"
       SFTPGO_ADMIN_PASSWORD = var.sftpgo_admin_password
       DASHBOARD_RESULTS_DIR = "/tmp/scan_results"
+      DASHBOARD_USERNAME    = var.dashboard_username
+      DASHBOARD_PASSWORD    = var.dashboard_password
+      SESSION_SECRET_KEY    = var.dashboard_session_secret_key
     }
   }
 

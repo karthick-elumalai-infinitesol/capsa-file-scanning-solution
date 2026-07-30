@@ -3,38 +3,47 @@ import csv
 import io
 import json
 import os
+import re
 import subprocess
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import boto3
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import BackgroundTasks, FastAPI, Form, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.middleware.sessions import SessionMiddleware
 
 
 APP_ROOT = Path(__file__).resolve().parents[1]
 RESULTS_DIR = Path(os.getenv("DASHBOARD_RESULTS_DIR", str(APP_ROOT / "scan_results")))
 RESULTS_FILE = RESULTS_DIR / "performance_runs.json"
+SNAPSHOTS_FILE = RESULTS_DIR / "daily_snapshots.json"
 SCRIPT_PATH = APP_ROOT / "scripts" / "performance_large_scan_aws.sh"
+MAX_SNAPSHOTS = 30
 
 load_dotenv(APP_ROOT / ".env")
 
 AWS_REGION = os.getenv("AWS_REGION", "us-east-2")
-AWS_ACCOUNT_ID = os.getenv("AWS_ACCOUNT_ID", "203733861310")
+AWS_ACCOUNT_ID = os.getenv("AWS_ACCOUNT_ID", "")
 STAGING_BUCKET = os.getenv("AWS_STAGING_BUCKET", "")
 CLEAN_BUCKET = os.getenv("AWS_CLEAN_BUCKET", "")
 QUARANTINE_BUCKET = os.getenv("AWS_QUARANTINE_BUCKET", "")
 
 SFTPGO_URL = os.getenv("SFTPGO_URL", "http://localhost:8090")
 SFTPGO_ADMIN_USER = os.getenv("SFTPGO_ADMIN_USER", "admin")
-SFTPGO_ADMIN_PASSWORD = os.getenv("SFTPGO_ADMIN_PASSWORD", "change-me-in-production")
+SFTPGO_ADMIN_PASSWORD = os.getenv("SFTPGO_ADMIN_PASSWORD", "")
+
+DASHBOARD_USERNAME = os.getenv("DASHBOARD_USERNAME", "")
+DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "")
+SESSION_SECRET_KEY = os.getenv("SESSION_SECRET_KEY", "")
 
 
 def _sftpgo_token() -> str:
@@ -74,8 +83,21 @@ def _sftpgo_post(path: str, body: dict) -> dict:
 RESULTS_DIR.mkdir(exist_ok=True)
 
 app = FastAPI(title="OpenSecOps Analyzer - File Scan Dashboard")
+app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET_KEY)
 app.mount("/static", StaticFiles(directory=str(APP_ROOT / "dashboard_ui" / "static")), name="static")
 templates = Jinja2Templates(directory=str(APP_ROOT / "dashboard_ui" / "templates"))
+
+
+@app.middleware("http")
+async def no_cache_static(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        # The Lambda deployment zip gives every file a fixed mtime, so
+        # StaticFiles' Last-Modified/ETag validators never change between
+        # deploys and browsers wrongly keep serving a stale cached copy
+        # forever. Force a full fetch every time instead.
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 s3_client = boto3.client("s3", region_name=AWS_REGION) if AWS_REGION else None
 
@@ -95,6 +117,78 @@ def load_runs() -> List[Dict[str, Any]]:
 
 def save_runs(runs: List[Dict[str, Any]]) -> None:
     RESULTS_FILE.write_text(json.dumps(runs, indent=2, default=str))
+
+
+def load_snapshots() -> List[Dict[str, Any]]:
+    if not SNAPSHOTS_FILE.exists():
+        return []
+    try:
+        return json.loads(SNAPSHOTS_FILE.read_text())
+    except Exception:
+        return []
+
+
+def save_snapshots(snapshots: List[Dict[str, Any]]) -> None:
+    snapshots = sorted(snapshots, key=lambda s: s["date"])[-MAX_SNAPSHOTS:]
+    SNAPSHOTS_FILE.write_text(json.dumps(snapshots, indent=2, default=str))
+
+
+def record_daily_snapshot(counts: Dict[str, Any]) -> List[Dict[str, Any]]:
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    snapshots = load_snapshots()
+    entry = next((s for s in snapshots if s["date"] == today), None)
+    if entry is None:
+        entry = {"date": today}
+        snapshots.append(entry)
+    entry.update(counts)
+    entry["recorded_at"] = now_utc()
+    save_snapshots(snapshots)
+    return snapshots
+
+
+def previous_snapshot(snapshots: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    prior = [s for s in snapshots if s["date"] < today]
+    return max(prior, key=lambda s: s["date"]) if prior else None
+
+
+def pct_trend(today_value: float, prior_value: Optional[float]) -> Optional[float]:
+    if prior_value is None or prior_value == 0:
+        return None
+    return round(((today_value - prior_value) / prior_value) * 100, 1)
+
+
+def fetch_tags_parallel(bucket_name: str, keys: List[str], max_workers: int = 20) -> Dict[str, Dict[str, str]]:
+    def _fetch(key: str) -> tuple:
+        tags_resp = s3_client.get_object_tagging(Bucket=bucket_name, Key=key)
+        return key, {t["Key"]: t["Value"] for t in tags_resp.get("TagSet", [])}
+
+    results: Dict[str, Dict[str, str]] = {}
+    if not keys:
+        return results
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for key, tags in pool.map(_fetch, keys):
+            results[key] = tags
+    return results
+
+
+def bucket_stats() -> Dict[str, Dict[str, Any]]:
+    buckets = {}
+    for zone, bucket_name in [("staging", STAGING_BUCKET), ("clean", CLEAN_BUCKET), ("quarantine", QUARANTINE_BUCKET)]:
+        if not bucket_name:
+            buckets[zone] = {"bucket": "", "object_count": 0, "size_bytes": 0}
+            continue
+        try:
+            total_size = 0
+            count = 0
+            paginator = s3_client.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=bucket_name):
+                count += len(page.get("Contents", []))
+                total_size += sum(obj.get("Size", 0) for obj in page.get("Contents", []))
+            buckets[zone] = {"bucket": bucket_name, "object_count": count, "size_bytes": total_size}
+        except Exception as exc:
+            buckets[zone] = {"bucket": bucket_name, "object_count": 0, "size_bytes": 0, "error": str(exc)}
+    return buckets
 
 
 def calculate_metrics(runs: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -197,9 +291,36 @@ def run_perf_script(run_id: str, file_count: int, file_size_mb: int, wait_timeou
     save_runs(runs)
 
 
+@app.get("/login", response_class=HTMLResponse)
+def login_form(request: Request):
+    if request.session.get("user"):
+        return RedirectResponse("/dashboard", status_code=303)
+    return templates.TemplateResponse("login.html", {"request": request, "error": None})
+
+
+@app.post("/login", response_class=HTMLResponse)
+def login_submit(request: Request, username: str = Form(...), password: str = Form(...)):
+    if username == DASHBOARD_USERNAME and password == DASHBOARD_PASSWORD:
+        request.session["user"] = username
+        return RedirectResponse("/dashboard", status_code=303)
+    return templates.TemplateResponse(
+        "login.html",
+        {"request": request, "error": "Invalid username or password."},
+        status_code=401,
+    )
+
+
+@app.get("/logout")
+def logout(request: Request):
+    request.session.clear()
+    return RedirectResponse("/login", status_code=303)
+
+
 @app.get("/", response_class=HTMLResponse)
 @app.get("/dashboard", response_class=HTMLResponse)
 def dashboard(request: Request):
+    if not request.session.get("user"):
+        return RedirectResponse("/login", status_code=303)
     return templates.TemplateResponse(
         "index.html",
         {"request": request, "aws_region": AWS_REGION, "aws_account_id": AWS_ACCOUNT_ID},
@@ -220,22 +341,7 @@ def scan_runs():
 
 @app.get("/api/aws/buckets")
 def aws_buckets():
-    buckets = {}
-    for zone, bucket_name in [("staging", STAGING_BUCKET), ("clean", CLEAN_BUCKET), ("quarantine", QUARANTINE_BUCKET)]:
-        if not bucket_name:
-            buckets[zone] = {"bucket": "", "object_count": 0, "size_bytes": 0}
-            continue
-        try:
-            total_size = 0
-            count = 0
-            paginator = s3_client.get_paginator("list_objects_v2")
-            for page in paginator.paginate(Bucket=bucket_name):
-                count += len(page.get("Contents", []))
-                total_size += sum(obj.get("Size", 0) for obj in page.get("Contents", []))
-            buckets[zone] = {"bucket": bucket_name, "object_count": count, "size_bytes": total_size}
-        except Exception as exc:
-            buckets[zone] = {"bucket": bucket_name, "object_count": 0, "size_bytes": 0, "error": str(exc)}
-    return JSONResponse({"buckets": buckets})
+    return JSONResponse({"buckets": bucket_stats()})
 
 
 @app.get("/api/aws/quarantine-files")
@@ -285,6 +391,28 @@ def file_scans(max_items: int = 100):
         return JSONResponse({"files": [], "total": 0, "error": str(exc)})
 
 
+@app.get("/api/aws/download-url")
+def download_url(zone: str, key: str):
+    bucket_map = {"staging": STAGING_BUCKET, "clean": CLEAN_BUCKET, "quarantine": QUARANTINE_BUCKET}
+    bucket_name = bucket_map.get(zone)
+    if not bucket_name:
+        return JSONResponse({"error": "Invalid bucket zone"}, status_code=400)
+    try:
+        filename = key.split("/")[-1]
+        url = s3_client.generate_presigned_url(
+            "get_object",
+            Params={
+                "Bucket": bucket_name,
+                "Key": key,
+                "ResponseContentDisposition": f'attachment; filename="{filename}"',
+            },
+            ExpiresIn=300,
+        )
+        return JSONResponse({"url": url})
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=500)
+
+
 @app.get("/api/aws/detection-summary")
 def detection_summary():
     if not QUARANTINE_BUCKET:
@@ -306,6 +434,115 @@ def detection_summary():
         return JSONResponse({"by_threat": by_threat, "by_company": by_company, "total_quarantined": total})
     except Exception as exc:
         return JSONResponse({"by_threat": {}, "by_company": {}, "total_quarantined": 0, "error": str(exc)})
+
+
+@app.get("/api/dashboard/overview")
+def dashboard_overview():
+    buckets = bucket_stats()
+    staging = buckets["staging"]
+    clean = buckets["clean"]
+    quarantine = buckets["quarantine"]
+    storage_gb = round((staging["size_bytes"] + clean["size_bytes"] + quarantine["size_bytes"]) / (1024 ** 3), 2)
+
+    active_partners = None
+    try:
+        users_data = _sftpgo_get("/api/v2/users?limit=100")
+        users = users_data if isinstance(users_data, list) else users_data.get("data", [])
+        active_partners = len(users)
+    except Exception:
+        active_partners = None
+
+    snapshots = record_daily_snapshot({
+        "staging_count": staging["object_count"],
+        "clean_count": clean["object_count"],
+        "quarantine_count": quarantine["object_count"],
+        "storage_gb": storage_gb,
+        **({"active_partners": active_partners} if active_partners is not None else {}),
+    })
+    prior = previous_snapshot(snapshots)
+
+    stats = {
+        "staging": {"value": staging["object_count"], "size_bytes": staging["size_bytes"],
+                    "trend_pct": pct_trend(staging["object_count"], prior.get("staging_count") if prior else None)},
+        "clean": {"value": clean["object_count"], "size_bytes": clean["size_bytes"],
+                  "trend_pct": pct_trend(clean["object_count"], prior.get("clean_count") if prior else None)},
+        "quarantine": {"value": quarantine["object_count"], "size_bytes": quarantine["size_bytes"],
+                       "trend_pct": pct_trend(quarantine["object_count"], prior.get("quarantine_count") if prior else None)},
+        "storage_gb": {"value": storage_gb,
+                       "trend_pct": pct_trend(storage_gb, prior.get("storage_gb") if prior else None)},
+        "active_partners": {"value": active_partners,
+                             "trend_pct": pct_trend(active_partners, prior.get("active_partners") if prior and active_partners is not None else None)
+                             if active_partners is not None else None},
+        "pipeline_status": "Degraded" if (staging.get("error") or clean.get("error") or quarantine.get("error")) else "Operational",
+    }
+
+    history = [
+        {
+            "date": s["date"],
+            "staging": s.get("staging_count", 0),
+            "clean": s.get("clean_count", 0),
+            "quarantine": s.get("quarantine_count", 0),
+        }
+        for s in sorted(snapshots, key=lambda s: s["date"])[-7:]
+    ]
+
+    top_threats: List[Dict[str, Any]] = []
+    recent_activity: List[Dict[str, Any]] = []
+    try:
+        threat_counts: Dict[str, int] = {}
+        scan_events = []
+        for zone, bucket_name in [("clean", CLEAN_BUCKET), ("quarantine", QUARANTINE_BUCKET)]:
+            if not bucket_name:
+                continue
+            paginator = s3_client.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=bucket_name, PaginationConfig={"MaxItems": 60}):
+                for obj in page.get("Contents", []):
+                    tags_resp = s3_client.get_object_tagging(Bucket=bucket_name, Key=obj["Key"])
+                    tags = {t["Key"]: t["Value"] for t in tags_resp.get("TagSet", [])}
+                    threat = tags.get("scan:threat-name", "")
+                    if zone == "quarantine" and threat and threat.upper() not in {"NONE", "UNKNOWN", ""}:
+                        threat_counts[threat] = threat_counts.get(threat, 0) + 1
+                    scan_events.append({
+                        "file": obj["Key"].split("/")[-1],
+                        "status": tags.get("scan:status", "UNKNOWN"),
+                        "company": tags.get("source:company", ""),
+                        "timestamp": str(obj["LastModified"]),
+                    })
+        top_threats = sorted(
+            [{"name": name, "count": count} for name, count in threat_counts.items()],
+            key=lambda t: t["count"], reverse=True,
+        )[:5]
+
+        scan_events.sort(key=lambda e: e["timestamp"], reverse=True)
+        for event in scan_events[:8]:
+            if event["status"] == "INFECTED":
+                recent_activity.append({
+                    "type": "threat", "title": f"Threat detected: {event['file']}",
+                    "detail": "Quarantined", "timestamp": event["timestamp"],
+                })
+            else:
+                recent_activity.append({
+                    "type": "clean", "title": f"File scanned and cleaned: {event['file']}",
+                    "detail": "Clean bucket", "timestamp": event["timestamp"],
+                })
+    except Exception:
+        pass
+
+    files_by_status = {
+        "clean": clean["object_count"],
+        "quarantine": quarantine["object_count"],
+        "in_progress": staging["object_count"],
+        "total": clean["object_count"] + quarantine["object_count"] + staging["object_count"],
+    }
+
+    return JSONResponse({
+        "generated_at": now_utc(),
+        "stats": stats,
+        "history": history,
+        "files_by_status": files_by_status,
+        "top_threats": top_threats,
+        "recent_activity": recent_activity,
+    })
 
 
 @app.get("/api/sftp/status")
@@ -344,22 +581,32 @@ def sftp_users():
         return JSONResponse({"users": [], "error": str(exc)})
 
 
+_SAFE_PATH_SEGMENT = re.compile(r"^[A-Za-z0-9_-]{1,63}$")
+
+
 @app.post("/api/sftp/users")
 def create_sftp_user(payload: Dict[str, Any]):
     username = payload.get("username")
     password = payload.get("password")
-    if not username or not password:
-        return JSONResponse({"error": "username and password are required"}, status_code=400)
+    company = payload.get("company")
+    if not username or not password or not company:
+        return JSONResponse({"error": "username, password and company are required"}, status_code=400)
+    if not _SAFE_PATH_SEGMENT.match(username) or not _SAFE_PATH_SEGMENT.match(company):
+        return JSONResponse(
+            {"error": "username and company must be 1-63 characters of letters, digits, '_' or '-'"},
+            status_code=400,
+        )
+    home_dir = f"/srv/sftpgo/data/{company}/{username}"
     body = {
         "username": username,
         "password": password,
         "status": 1,
-        "home_dir": f"/srv/sftpgo/data/{username}",
+        "home_dir": home_dir,
         "permissions": {"/": ["*"]},
     }
     try:
         user = _sftpgo_post("/api/v2/users", body)
-        return JSONResponse({"created": True, "username": user.get("username")})
+        return JSONResponse({"created": True, "username": user.get("username"), "company": company, "home_dir": home_dir})
     except urllib.error.HTTPError as exc:
         return JSONResponse({"created": False, "error": exc.read().decode()}, status_code=exc.code)
     except Exception as exc:
@@ -380,6 +627,127 @@ def download_csv():
             run.get("completed_at"), run.get("return_code"),
         ])
     return JSONResponse({"csv": output.getvalue()})
+
+
+@app.get("/api/report/summary")
+def report_summary(company: str = ""):
+    company = company.strip()
+    counts = {"staging": 0, "clean": 0, "quarantine": 0}
+    sizes = {"staging": 0, "clean": 0, "quarantine": 0}
+    errors: Dict[str, str] = {}
+
+    if STAGING_BUCKET:
+        try:
+            paginator = s3_client.get_paginator("list_objects_v2")
+            prefix = f"{company}/" if company else ""
+            for page in paginator.paginate(Bucket=STAGING_BUCKET, Prefix=prefix):
+                for obj in page.get("Contents", []):
+                    counts["staging"] += 1
+                    sizes["staging"] += obj.get("Size", 0)
+        except Exception as exc:
+            errors["staging"] = str(exc)
+
+    for zone, bucket_name in [("clean", CLEAN_BUCKET), ("quarantine", QUARANTINE_BUCKET)]:
+        if not bucket_name:
+            continue
+        try:
+            paginator = s3_client.get_paginator("list_objects_v2")
+            objects = []
+            for page in paginator.paginate(Bucket=bucket_name):
+                objects.extend(page.get("Contents", []))
+
+            if company:
+                tags_by_key = fetch_tags_parallel(bucket_name, [obj["Key"] for obj in objects])
+                objects = [obj for obj in objects if tags_by_key.get(obj["Key"], {}).get("source:company", "") == company]
+
+            counts[zone] = len(objects)
+            sizes[zone] = sum(obj.get("Size", 0) for obj in objects)
+        except Exception as exc:
+            errors[zone] = str(exc)
+
+    total = counts["staging"] + counts["clean"] + counts["quarantine"]
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["CAPSA File Scan Summary Report"])
+    writer.writerow(["Generated At", now_utc()])
+    writer.writerow(["Partner Filter", company or "All Partners"])
+    writer.writerow([])
+    writer.writerow(["Metric", "File Count", "Total Size (bytes)"])
+    writer.writerow(["Incoming (Staging)", counts["staging"], sizes["staging"]])
+    writer.writerow(["Clean", counts["clean"], sizes["clean"]])
+    writer.writerow(["Quarantined", counts["quarantine"], sizes["quarantine"]])
+    writer.writerow(["Total", total, sizes["staging"] + sizes["clean"] + sizes["quarantine"]])
+    if errors:
+        writer.writerow([])
+        writer.writerow(["Warnings"])
+        for zone, msg in errors.items():
+            writer.writerow([zone, msg])
+
+    return JSONResponse({
+        "generated_at": now_utc(),
+        "company": company or None,
+        "counts": counts,
+        "sizes": sizes,
+        "total": total,
+        "errors": errors,
+        "csv": output.getvalue(),
+    })
+
+
+@app.get("/api/report/file-scans")
+def report_file_scans():
+    try:
+        output = io.StringIO()
+        writer = csv.writer(output)
+        writer.writerow([
+            "key", "bucket", "size_bytes", "last_modified",
+            "scan_status", "scan_engine", "scan_timestamp", "threat_name",
+            "company", "batch_id", "review_status", "original_path",
+            "data_classification", "hipaa_compliance",
+        ])
+        for zone, bucket_name in [("clean", CLEAN_BUCKET), ("quarantine", QUARANTINE_BUCKET)]:
+            if not bucket_name:
+                continue
+            paginator = s3_client.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=bucket_name):
+                for obj in page.get("Contents", []):
+                    tags_resp = s3_client.get_object_tagging(Bucket=bucket_name, Key=obj["Key"])
+                    tags = {t["Key"]: t["Value"] for t in tags_resp.get("TagSet", [])}
+                    writer.writerow([
+                        obj["Key"], zone, obj["Size"], str(obj["LastModified"]),
+                        tags.get("scan:status", ""), tags.get("scan:engine", ""),
+                        tags.get("scan:timestamp", ""), tags.get("scan:threat-name", ""),
+                        tags.get("source:company", ""), tags.get("migration:batch-id", ""),
+                        tags.get("review:status", ""), tags.get("source:original-path", ""),
+                        tags.get("data:classification", ""), tags.get("compliance:hipaa", ""),
+                    ])
+        return JSONResponse({"csv": output.getvalue()})
+    except Exception as exc:
+        return JSONResponse({"csv": "", "error": str(exc)})
+
+
+@app.post("/api/aws/file-scans/delete")
+def delete_file_scans(payload: Dict[str, Any]):
+    files = payload.get("files", [])
+    if not files:
+        return JSONResponse({"deleted": 0, "errors": [], "error": "No files provided"}, status_code=400)
+    bucket_map = {"clean": CLEAN_BUCKET, "quarantine": QUARANTINE_BUCKET}
+    deleted = 0
+    errors = []
+    for entry in files:
+        key = entry.get("key")
+        zone = entry.get("bucket")
+        bucket_name = bucket_map.get(zone)
+        if not key or not bucket_name:
+            errors.append({"key": key, "error": "Invalid key or bucket zone"})
+            continue
+        try:
+            s3_client.delete_object(Bucket=bucket_name, Key=key)
+            deleted += 1
+        except Exception as exc:
+            errors.append({"key": key, "error": str(exc)})
+    return JSONResponse({"deleted": deleted, "errors": errors})
 
 
 @app.post("/api/start-scan")

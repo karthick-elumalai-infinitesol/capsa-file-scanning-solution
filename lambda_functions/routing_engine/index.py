@@ -57,6 +57,8 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         "error_details": [],
     }
 
+    file_lines: List[str] = []
+
     for scan_result in scan_results:
         try:
             status = normalize_status(scan_result)
@@ -65,16 +67,32 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             if status == STATUS_CLEAN:
                 route_to_clean(source_bucket, file_key, scan_result)
                 summary["moved_to_clean"] += 1
+                file_lines.append(
+                    f"CLEAN: {file_key}\n"
+                    f"  from: s3://{source_bucket}\n"
+                    f"  to:   s3://{CLEAN_BUCKET}"
+                )
             elif status in (STATUS_INFECTED, STATUS_SUSPICIOUS):
                 route_to_quarantine(source_bucket, file_key, scan_result, status)
                 summary["moved_to_quarantine"] += 1
+                file_lines.append(
+                    f"{status}: {file_key}\n"
+                    f"  from:   s3://{source_bucket}\n"
+                    f"  to:     s3://{QUARANTINE_BUCKET}\n"
+                    f"  threat: {scan_result.get('threat_name') or 'NONE'}"
+                )
             elif status == STATUS_SCAN_ERROR:
                 handle_scan_error(source_bucket, file_key, scan_result)
                 summary["scan_errors"] += 1
+                file_lines.append(
+                    f"SCAN_ERROR: {file_key}\n"
+                    f"  held for manual review in: s3://{source_bucket}"
+                )
         except Exception as exc:
             logger.error("Error routing scan result: %s", exc, exc_info=True)
             summary["errors"] += 1
             summary["error_details"].append(str(exc))
+            file_lines.append(f"ERROR: {scan_result.get('key', '?')}\n  {exc}")
 
     send_alert(
         "CAPSA routing complete\n"
@@ -82,7 +100,9 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         f"Clean files: {summary['moved_to_clean']}\n"
         f"Quarantined files: {summary['moved_to_quarantine']}\n"
         f"Scan errors held: {summary['scan_errors']}\n"
-        f"Routing errors: {summary['errors']}",
+        f"Routing errors: {summary['errors']}\n"
+        "\n"
+        "File details:\n" + "\n\n".join(file_lines),
         severity="INFO" if summary["errors"] == 0 else "ERROR",
     )
     return {"statusCode": 200 if summary["errors"] == 0 else 207, "body": json.dumps(summary)}

@@ -15,12 +15,12 @@ function compareForSort(a, b) {
   return 0;
 }
 
-function populateStatusOptions(selectId, values) {
+function populateStatusOptions(selectId, values, allLabel = "All Statuses") {
   const select = document.getElementById(selectId);
   if (!select) return;
   const current = select.value;
   const distinct = [...new Set(values.filter(Boolean))].sort();
-  select.innerHTML = `<option value="">All Statuses</option>` +
+  select.innerHTML = `<option value="">${allLabel}</option>` +
     distinct.map(v => `<option value="${v}">${v}</option>`).join("");
   if (distinct.includes(current)) select.value = current;
 }
@@ -29,6 +29,41 @@ function updateSortIndicators(containerSelector, sortKey, sortDir) {
   document.querySelectorAll(`${containerSelector} th[data-sort] .sort-ind`).forEach(s => s.textContent = "↕");
   const active = document.querySelector(`${containerSelector} th[data-sort="${sortKey}"] .sort-ind`);
   if (active) active.textContent = sortDir === "asc" ? "↑" : "↓";
+}
+
+function numberLabel(n) {
+  if (n === null || n === undefined) return "–";
+  return Number(n).toLocaleString();
+}
+
+function trendLabel(pct) {
+  if (pct === null || pct === undefined) {
+    return { text: "No baseline yet", cls: "trend-muted" };
+  }
+  if (pct === 0) return { text: "No change vs yesterday", cls: "trend-muted" };
+  const arrow = pct > 0 ? "↑" : "↓";
+  const cls = pct > 0 ? "trend-up" : "trend-down";
+  return { text: `${arrow} ${Math.abs(pct)}% vs yesterday`, cls };
+}
+
+function setTrend(elId, pct) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  const { text, cls } = trendLabel(pct);
+  el.textContent = text;
+  el.className = `stat-trend ${cls}`;
+}
+
+function timeAgoLabel(isoTimestamp) {
+  const then = new Date(isoTimestamp.replace(" ", "T").replace(/\+00:00$/, "Z"));
+  if (isNaN(then.getTime())) return "-";
+  const diffMs = Date.now() - then.getTime();
+  const mins = Math.floor(diffMs / 60000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
 }
 
 const viewIntervals = {};
@@ -83,30 +118,149 @@ function closeDetail() {
   document.getElementById("detailModal").classList.add("hidden");
 }
 
+let scanOverviewChart = null;
+let filesByStatusChart = null;
+
+function renderScanOverviewChart(history) {
+  const canvas = document.getElementById("scanOverviewChart");
+  if (!canvas || typeof Chart === "undefined") return;
+  const labels = history.map(h => h.date.slice(5));
+  const data = {
+    labels,
+    datasets: [
+      { label: "Uploaded", data: history.map(h => h.staging), borderColor: "#3b82f6", backgroundColor: "rgba(59,130,246,0.08)", tension: 0.35, fill: true, pointRadius: 3 },
+      { label: "Clean", data: history.map(h => h.clean), borderColor: "#16a34a", backgroundColor: "rgba(22,163,74,0.06)", tension: 0.35, fill: true, pointRadius: 3 },
+      { label: "Quarantined", data: history.map(h => h.quarantine), borderColor: "#dc2626", backgroundColor: "rgba(220,38,38,0.06)", tension: 0.35, fill: true, pointRadius: 3 },
+    ],
+  };
+  const options = {
+    responsive: true,
+    maintainAspectRatio: false,
+    interaction: { mode: "index", intersect: false },
+    plugins: { legend: { position: "bottom", labels: { usePointStyle: true, boxWidth: 8, padding: 16, font: { size: 12 } } } },
+    scales: {
+      y: { beginAtZero: true, grid: { color: "#eef2f6" }, ticks: { font: { size: 11 } } },
+      x: { grid: { display: false }, ticks: { font: { size: 11 } } },
+    },
+  };
+  if (scanOverviewChart) {
+    scanOverviewChart.data = data;
+    scanOverviewChart.update();
+  } else {
+    scanOverviewChart = new Chart(canvas.getContext("2d"), { type: "line", data, options });
+  }
+}
+
+function renderFilesByStatusChart(status) {
+  const canvas = document.getElementById("filesByStatusChart");
+  const legend = document.getElementById("filesByStatusLegend");
+  if (!canvas || typeof Chart === "undefined") return;
+  const total = status.total || 0;
+  const segments = [
+    { label: "Clean", value: status.clean, color: "#3b82f6" },
+    { label: "Quarantined", value: status.quarantine, color: "#dc2626" },
+    { label: "In Progress", value: status.in_progress, color: "#94a3b8" },
+  ];
+  const data = {
+    labels: segments.map(s => s.label),
+    datasets: [{ data: segments.map(s => s.value), backgroundColor: segments.map(s => s.color), borderWidth: 0 }],
+  };
+  const options = {
+    responsive: true,
+    maintainAspectRatio: false,
+    cutout: "72%",
+    plugins: { legend: { display: false }, tooltip: { enabled: true } },
+  };
+  if (filesByStatusChart) {
+    filesByStatusChart.data = data;
+    filesByStatusChart.update();
+  } else {
+    filesByStatusChart = new Chart(canvas.getContext("2d"), { type: "doughnut", data, options });
+  }
+  if (legend) {
+    legend.innerHTML = `
+      <div class="donut-center-label"><strong>${numberLabel(total)}</strong><span>Total Files</span></div>
+      ${segments.map(s => `
+        <div class="donut-legend-row">
+          <span class="donut-dot" style="background:${s.color}"></span>
+          <span class="donut-legend-label">${s.label}</span>
+          <span class="donut-legend-value">${numberLabel(s.value)} (${total ? ((s.value / total) * 100).toFixed(1) : "0.0"}%)</span>
+        </div>`).join("")}
+    `;
+  }
+}
+
+function renderTopThreats(threats) {
+  const el = document.getElementById("topThreatsList");
+  if (!el) return;
+  if (!threats || threats.length === 0) {
+    el.innerHTML = `<p class="empty-hint">No threats detected.</p>`;
+    return;
+  }
+  el.innerHTML = threats.map(t => `
+    <div class="threat-row">
+      <span class="threat-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+      </span>
+      <span class="threat-name">${t.name}</span>
+      <span class="threat-count">${t.count}</span>
+    </div>`).join("");
+}
+
+function renderRecentActivity(activity) {
+  const el = document.getElementById("recentActivityList");
+  if (!el) return;
+  if (!activity || activity.length === 0) {
+    el.innerHTML = `<p class="empty-hint">No recent activity.</p>`;
+    return;
+  }
+  el.innerHTML = activity.map(a => `
+    <div class="activity-row">
+      <span class="activity-icon activity-icon-${a.type}">
+        ${a.type === "threat"
+          ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>'
+          : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z"/><polyline points="9 12 11 14 15 10"/></svg>'}
+      </span>
+      <div class="activity-body">
+        <span class="activity-title">${a.title}</span>
+        <span class="activity-detail">${a.detail}</span>
+      </div>
+      <span class="activity-time">${timeAgoLabel(a.timestamp)}</span>
+    </div>`).join("");
+}
+
 async function refreshDashboard() {
   try {
-    const bucketResp = await fetch("/api/aws/buckets").then(r => r.json());
-    const buckets = bucketResp.buckets;
+    const overview = await fetch("/api/dashboard/overview").then(r => r.json());
+    const stats = overview.stats;
 
-    if (buckets.staging) {
-      document.getElementById("stagingCount").innerText = buckets.staging.object_count;
-      document.getElementById("stagingSize").innerText = bytesLabel(buckets.staging.size_bytes);
-    }
-    if (buckets.clean) {
-      document.getElementById("cleanCount").innerText = buckets.clean.object_count;
-      document.getElementById("cleanSize").innerText = bytesLabel(buckets.clean.size_bytes);
-    }
-    if (buckets.quarantine) {
-      document.getElementById("quarantineCount").innerText = buckets.quarantine.object_count;
-      document.getElementById("quarantineSize").innerText = bytesLabel(buckets.quarantine.size_bytes);
-    }
+    document.getElementById("stagingCount").innerText = numberLabel(stats.staging.value);
+    setTrend("trendStaging", stats.staging.trend_pct);
+    document.getElementById("cleanCount").innerText = numberLabel(stats.clean.value);
+    setTrend("trendClean", stats.clean.trend_pct);
+    document.getElementById("quarantineCount").innerText = numberLabel(stats.quarantine.value);
+    setTrend("trendQuarantine", stats.quarantine.trend_pct);
+    document.getElementById("storageGb").innerText = numberLabel(stats.storage_gb.value);
+    setTrend("trendStorage", stats.storage_gb.trend_pct);
+    document.getElementById("activePartners").innerText = numberLabel(stats.active_partners.value);
+    setTrend("trendPartners", stats.active_partners.trend_pct);
 
-    const staging = buckets.staging?.object_count || 0;
-    const clean = buckets.clean?.object_count || 0;
-    const q = buckets.quarantine?.object_count || 0;
-    document.getElementById("totalProcessed").innerText = clean + q;
-    document.getElementById("totalThreats").innerText = q;
-    document.getElementById("throughputRate").innerText = `${q + clean} total files processed`;
+    const pipelineEl = document.getElementById("pipelineStatus");
+    pipelineEl.innerText = stats.pipeline_status;
+    pipelineEl.className = stats.pipeline_status === "Operational" ? "text-success" : "text-danger";
+
+    const staging = stats.staging.value || 0;
+    const clean = stats.clean.value || 0;
+    const q = stats.quarantine.value || 0;
+    document.getElementById("flowStatUpload").innerText = `${numberLabel(staging)} files in staging`;
+    document.getElementById("flowStatScan").innerText = `${numberLabel(clean + q)} scanned`;
+    document.getElementById("flowStatRoute").innerText = `${numberLabel(clean)} clean | ${numberLabel(q)} quarantined`;
+    document.getElementById("throughputRate").innerText = `${numberLabel(overview.files_by_status.total)} total files processed`;
+
+    renderScanOverviewChart(overview.history);
+    renderFilesByStatusChart(overview.files_by_status);
+    renderTopThreats(overview.top_threats);
+    renderRecentActivity(overview.recent_activity);
   } catch (e) {
     console.error("Refresh failed:", e);
   }
@@ -119,20 +273,16 @@ async function refreshSftpStatus() {
     const r = await fetch("/api/sftp/status");
     const data = await r.json();
     if (data.status === "online") {
-      document.getElementById("sftpStatusText").innerText = "Online";
-      document.getElementById("sftpStatusText").style.color = "#16a34a";
-      document.getElementById("sftpVersion").innerText = `v${data.version} · ${data.active_connections} active connections`;
-      document.getElementById("activePartners").innerText = data.total_users;
+      document.getElementById("healthSftpDot").className = "health-dot online";
       document.getElementById("healthSftp").innerText = `v${data.version} · Online`;
+      document.getElementById("activePartners").innerText = numberLabel(data.total_users);
     } else {
-      document.getElementById("sftpStatusText").innerText = "Offline";
-      document.getElementById("sftpStatusText").style.color = "#dc2626";
-      document.getElementById("sftpVersion").innerText = "Unreachable";
+      document.getElementById("healthSftpDot").className = "health-dot offline";
+      document.getElementById("healthSftp").innerText = "Offline";
     }
   } catch (e) {
-    document.getElementById("sftpStatusText").innerText = "Offline";
-    document.getElementById("sftpStatusText").style.color = "#dc2626";
-    document.getElementById("sftpVersion").innerText = "Connection error";
+    document.getElementById("healthSftpDot").className = "health-dot offline";
+    document.getElementById("healthSftp").innerText = "Offline";
   }
 }
 
@@ -145,8 +295,20 @@ async function loadPartnersView() {
     renderPartnersTable(partnerRows);
   } catch (e) {
     const table = document.getElementById("sftpUsersTable");
-    if (table) table.innerHTML = `<tr><td colspan="6">Error loading partners.</td></tr>`;
+    if (table) table.innerHTML = `<tr><td colspan="7">Error loading partners.</td></tr>`;
   }
+}
+
+function companyFromHomeDir(homeDir) {
+  // SFTP accounts are provisioned with home_dir = /srv/sftpgo/data/<company>/<username>
+  // (see dashboard_ui/app.py create_sftp_user). Older accounts predating that
+  // scheme have no company segment (/srv/sftpgo/data/<username>).
+  const parts = (homeDir || "").split("/").filter(Boolean);
+  const dataIdx = parts.indexOf("data");
+  if (dataIdx >= 0 && parts.length > dataIdx + 2) {
+    return parts[dataIdx + 1];
+  }
+  return "UNKNOWN";
 }
 
 function renderPartnersTable(users) {
@@ -154,25 +316,36 @@ function renderPartnersTable(users) {
   if (!table) return;
   table.innerHTML = "";
   if (!users || users.length === 0) {
-    table.innerHTML = `<tr><td colspan="6">No partners provisioned.</td></tr>`;
+    table.innerHTML = `<tr><td colspan="7">No partners provisioned.</td></tr>`;
     return;
   }
   users.forEach((u, i) => {
     const keyCount = u.public_keys ? u.public_keys.length : 0;
     const s3config = u.filesystem?.s3config || {};
-    const company = (u.username || "").replace(/-/g, " ").replace(/\b\w/g, c => c.toUpperCase());
+    const company = companyFromHomeDir(u.home_dir);
     const row = document.createElement("tr");
     row.style.cursor = "pointer";
-    row.onclick = () => openPartnerDetail(i);
+    row.title = "Click to view this partner's files in Inventory";
+    row.onclick = () => viewPartnerFiles(company);
     row.innerHTML = `
       <td><code>${u.username}</code></td>
       <td><strong>${company}</strong></td>
       <td>${u.home_dir || "/"}</td>
       <td>s3://${s3config.bucket || "-"}/${s3config.key_prefix || ""}</td>
       <td>${keyCount} SSH key${keyCount !== 1 ? "s" : ""} ${u.has_password ? "+ password" : ""}</td>
-      <td><span class="badge ACTIVE">Active</span></td>`;
+      <td><span class="badge ACTIVE">Active</span></td>
+      <td class="actions-cell">
+        <button class="row-action-btn config-btn" onclick="event.stopPropagation(); openPartnerDetail(${i})" title="View partner configuration">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </td>`;
     table.appendChild(row);
   });
+}
+
+function viewPartnerFiles(company) {
+  pendingPartnerFilter = company;
+  showView("inventory");
 }
 
 function openPartnerDetail(index) {
@@ -180,6 +353,7 @@ function openPartnerDetail(index) {
   const s3config = u.filesystem?.s3config || {};
   openDetail(`Partner: ${u.username}`, [
     ["Username", u.username],
+    ["Company", companyFromHomeDir(u.home_dir)],
     ["Home Directory", u.home_dir || "/"],
     ["S3 Bucket", s3config.bucket || "-"],
     ["S3 Key Prefix", s3config.key_prefix || "-"],
@@ -188,7 +362,6 @@ function openPartnerDetail(index) {
     ["Password Auth", u.has_password ? "Enabled" : "Disabled"],
     ["Raw Status Value", u.status !== undefined ? String(u.status) : "-"],
     ["Permissions", JSON.stringify(u.permissions || {}, null, 2)],
-    ["Raw User Object", JSON.stringify(u, null, 2)],
   ]);
 }
 
@@ -204,7 +377,7 @@ async function loadQuarantineView() {
     applyQuarantineFilter();
   } catch (e) {
     const table = document.getElementById("quarantineTable");
-    if (table) table.innerHTML = `<tr><td colspan="7">Error loading quarantine files.</td></tr>`;
+    if (table) table.innerHTML = `<tr><td colspan="8">Error loading quarantine files.</td></tr>`;
   }
 }
 
@@ -254,7 +427,7 @@ function renderQuarantineTable(files) {
   if (!table) return;
   table.innerHTML = "";
   if (!files || files.length === 0) {
-    table.innerHTML = `<tr><td colspan="7">No threats detected. All files clean.</td></tr>`;
+    table.innerHTML = `<tr><td colspan="8">No threats detected. All files clean.</td></tr>`;
     return;
   }
   files.forEach((file, i) => {
@@ -274,7 +447,12 @@ function renderQuarantineTable(files) {
       <td>${company}</td>
       <td>${batch}</td>
       <td><span class="badge ${review}">${review}</span></td>
-      <td>${date}</td>`;
+      <td>${date}</td>
+      <td class="actions-cell">
+        <button class="row-action-btn download-btn" onclick="event.stopPropagation(); downloadQuarantineFile(${i})" title="Download this file">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        </button>
+      </td>`;
     table.appendChild(row);
   });
 }
@@ -299,36 +477,32 @@ function openQuarantineDetail(index) {
   ]);
 }
 
-function switchInventoryTab(name) {
-  document.querySelectorAll("#view-inventory .tab-btn").forEach(t => t.classList.remove("active"));
-  document.querySelectorAll("#view-inventory .tab-panel").forEach(t => t.classList.remove("active"));
-  document.querySelector(`#view-inventory .tab-btn[onclick*="${name}"]`).classList.add("active");
-  document.getElementById(`inv-panel-${name}`).classList.add("active");
-  refreshInventoryActiveTab();
-}
-
 function refreshInventoryActiveTab() {
-  const runsPanel = document.getElementById("inv-panel-runs");
-  if (runsPanel && runsPanel.classList.contains("active")) {
-    if (typeof loadInventoryRuns === "function") loadInventoryRuns();
-  } else {
-    loadInventoryFileScans();
-  }
+  loadInventoryFileScans();
 }
 
 let fileScanRows = [];
 let fileScanView = [];
-let fileScanFilter = { search: "", status: "", sortKey: "last_modified", sortDir: "desc" };
+let fileScanFilter = { search: "", status: "", partner: "", sortKey: "last_modified", sortDir: "desc" };
+let fileScanSelected = new Set();
+let pendingPartnerFilter = null;
 
 async function loadInventoryFileScans() {
   try {
     const data = await fetch("/api/aws/file-scans?max_items=100").then(r => r.json());
     fileScanRows = data.files || [];
+    fileScanSelected.clear();
     populateStatusOptions("fileScanStatusFilter", fileScanRows.map(f => (f.tags || {})["scan:status"] || "UNKNOWN"));
+    populateStatusOptions("fileScanPartnerFilter", fileScanRows.map(f => (f.tags || {})["source:company"] || "UNKNOWN"), "All Partners");
+    if (pendingPartnerFilter !== null) {
+      const select = document.getElementById("fileScanPartnerFilter");
+      if (select) select.value = pendingPartnerFilter;
+      pendingPartnerFilter = null;
+    }
     applyFileScanFilter();
   } catch (e) {
     const table = document.getElementById("fileScansTable");
-    if (table) table.innerHTML = `<tr><td colspan="8">Error loading file scans.</td></tr>`;
+    if (table) table.innerHTML = `<tr><td colspan="10">Error loading file scans.</td></tr>`;
   }
 }
 
@@ -338,6 +512,7 @@ function sortFileScanRows(rows) {
     let av, bv;
     if (sortKey === "size") { av = a.size; bv = b.size; }
     else if (sortKey === "status") { av = (a.tags || {})["scan:status"] || ""; bv = (b.tags || {})["scan:status"] || ""; }
+    else if (sortKey === "company") { av = (a.tags || {})["source:company"] || ""; bv = (b.tags || {})["source:company"] || ""; }
     else { av = a.last_modified || ""; bv = b.last_modified || ""; }
     const cmp = compareForSort(av, bv);
     return sortDir === "asc" ? cmp : -cmp;
@@ -347,18 +522,22 @@ function sortFileScanRows(rows) {
 function applyFileScanFilter() {
   fileScanFilter.search = (document.getElementById("fileScanSearch")?.value || "").toLowerCase();
   fileScanFilter.status = document.getElementById("fileScanStatusFilter")?.value || "";
+  fileScanFilter.partner = document.getElementById("fileScanPartnerFilter")?.value || "";
 
   const filtered = fileScanRows.filter(file => {
     const tags = file.tags || {};
     const status = tags["scan:status"] || "UNKNOWN";
+    const company = tags["source:company"] || "UNKNOWN";
     const matchesSearch = !fileScanFilter.search ||
       textIncludes(file.key, fileScanFilter.search) ||
-      textIncludes(tags["source:company"], fileScanFilter.search) ||
+      textIncludes(company, fileScanFilter.search) ||
       textIncludes(tags["scan:threat-name"], fileScanFilter.search);
     const matchesStatus = !fileScanFilter.status || status === fileScanFilter.status;
-    return matchesSearch && matchesStatus;
+    const matchesPartner = !fileScanFilter.partner || company === fileScanFilter.partner;
+    return matchesSearch && matchesStatus && matchesPartner;
   });
 
+  fileScanSelected.clear();
   fileScanView = sortFileScanRows(filtered);
   renderFileScansTable(fileScanView);
 }
@@ -371,8 +550,110 @@ function sortFileScanBy(key) {
     fileScanFilter.sortDir = "asc";
   }
   updateSortIndicators("#inv-panel-filescans", fileScanFilter.sortKey, fileScanFilter.sortDir);
+  fileScanSelected.clear();
   fileScanView = sortFileScanRows(fileScanView);
   renderFileScansTable(fileScanView);
+}
+
+function syncFileScanActionButtons() {
+  const disabled = fileScanSelected.size === 0;
+  document.getElementById("deleteFileScansBtn").disabled = disabled;
+  document.getElementById("downloadFileScansBtn").disabled = disabled;
+}
+
+function toggleFileScanSelection(index) {
+  if (fileScanSelected.has(index)) fileScanSelected.delete(index);
+  else fileScanSelected.add(index);
+  syncFileScanActionButtons();
+  updateSelectAllCheckbox();
+}
+
+function toggleSelectAll() {
+  if (isAllSelected()) fileScanSelected.clear();
+  else fileScanView.forEach((_, i) => fileScanSelected.add(i));
+  renderFileScansTable(fileScanView);
+  syncFileScanActionButtons();
+}
+
+function isAllSelected() {
+  return fileScanView.length > 0 && fileScanSelected.size === fileScanView.length;
+}
+
+function updateSelectAllCheckbox() {
+  const cb = document.getElementById("selectAllFileScans");
+  if (cb) cb.checked = isAllSelected();
+}
+
+async function downloadFileByZoneKey(zone, key) {
+  try {
+    const resp = await fetch(`/api/aws/download-url?zone=${encodeURIComponent(zone)}&key=${encodeURIComponent(key)}`);
+    const data = await resp.json();
+    if (!resp.ok || data.error) throw new Error(data.error || "Failed to get download link");
+    const a = document.createElement("a");
+    a.href = data.url;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  } catch (e) {
+    alert("Failed to download file: " + e.message);
+  }
+}
+
+function downloadFileScan(index) {
+  const file = fileScanView[index];
+  downloadFileByZoneKey(file.bucket, file.key);
+}
+
+function downloadQuarantineFile(index) {
+  const file = quarantineView[index];
+  downloadFileByZoneKey("quarantine", file.key);
+}
+
+function generateSingleFileReport(index) {
+  const file = fileScanView[index];
+  const tags = file.tags || {};
+  const headers = [
+    "key", "bucket", "size_bytes", "last_modified",
+    "scan_status", "scan_engine", "scan_timestamp", "threat_name",
+    "company", "batch_id", "review_status", "original_path",
+    "data_classification", "hipaa_compliance",
+  ];
+  const values = [
+    file.key, file.bucket, file.size, file.last_modified,
+    tags["scan:status"] || "", tags["scan:engine"] || "",
+    tags["scan:timestamp"] || "", tags["scan:threat-name"] || "",
+    tags["source:company"] || "", tags["migration:batch-id"] || "",
+    tags["review:status"] || "", tags["source:original-path"] || "",
+    tags["data:classification"] || "", tags["compliance:hipaa"] || "",
+  ];
+  const csv = [headers.join(","), values.map(v => `"${v}"`).join(",")].join("\n");
+  const blob = new Blob([csv], { type: "text/csv" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `file-scan-${file.key.split("/").pop()}-report.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+async function deleteSingleFileScan(index) {
+  const file = fileScanView[index];
+  if (!confirm(`Delete "${file.key.split("/").pop()}" from S3 ${file.bucket} bucket? This cannot be undone.`)) return;
+  try {
+    const resp = await fetch("/api/aws/file-scans/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ files: [{ key: file.key, bucket: file.bucket }] }),
+    });
+    const result = await resp.json();
+    if (!resp.ok) throw new Error(result.error || "Delete failed");
+    fileScanSelected.clear();
+    await loadInventoryFileScans();
+  } catch (e) {
+    alert("Failed to delete: " + e.message);
+  }
 }
 
 function renderFileScansTable(files) {
@@ -380,9 +661,12 @@ function renderFileScansTable(files) {
   if (!table) return;
   table.innerHTML = "";
   if (!files || files.length === 0) {
-    table.innerHTML = `<tr><td colspan="8">No scanned files found.</td></tr>`;
+    table.innerHTML = `<tr><td colspan="10">No scanned files found.</td></tr>`;
+    updateSelectAllCheckbox();
+    syncFileScanActionButtons();
     return;
   }
+  fileScanSelected = new Set([...fileScanSelected].filter(i => i < files.length));
   files.forEach((file, i) => {
     const tags = file.tags || {};
     const status = tags["scan:status"] || "UNKNOWN";
@@ -391,19 +675,31 @@ function renderFileScansTable(files) {
     const batch = tags["migration:batch-id"] || "-";
     const date = file.last_modified ? file.last_modified.slice(0, 19).replace("T", " ") : "-";
     const row = document.createElement("tr");
-    row.style.cursor = "pointer";
-    row.onclick = () => openFileScanDetail(i);
     row.innerHTML = `
-      <td title="${file.key}">${file.key.split("/").pop()}</td>
-      <td>${file.bucket}</td>
-      <td>${bytesLabel(file.size)}</td>
-      <td><span class="badge ${status}">${status}</span></td>
-      <td>${threat}</td>
-      <td>${company}</td>
-      <td>${batch}</td>
-      <td>${date}</td>`;
+      <td><input type="checkbox" class="file-scan-check" data-index="${i}" ${fileScanSelected.has(i) ? "checked" : ""} onclick="event.stopPropagation(); toggleFileScanSelection(${i})" /></td>
+      <td title="${file.key}" style="cursor:pointer" onclick="openFileScanDetail(${i})">${file.key.split("/").pop()}</td>
+      <td style="cursor:pointer" onclick="openFileScanDetail(${i})">${file.bucket}</td>
+      <td style="cursor:pointer" onclick="openFileScanDetail(${i})">${bytesLabel(file.size)}</td>
+      <td style="cursor:pointer" onclick="openFileScanDetail(${i})"><span class="badge ${status}">${status}</span></td>
+      <td style="cursor:pointer" onclick="openFileScanDetail(${i})">${threat}</td>
+      <td style="cursor:pointer" onclick="openFileScanDetail(${i})">${company}</td>
+      <td style="cursor:pointer" onclick="openFileScanDetail(${i})">${batch}</td>
+      <td style="cursor:pointer" onclick="openFileScanDetail(${i})">${date}</td>
+      <td class="actions-cell">
+        <button class="row-action-btn download-btn" onclick="event.stopPropagation(); downloadFileScan(${i})" title="Download this file">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        </button>
+        <button class="row-action-btn report-btn" onclick="event.stopPropagation(); generateSingleFileReport(${i})" title="Download report for this file">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="9" y1="15" x2="15" y2="15"/><line x1="9" y1="11" x2="12" y2="11"/></svg>
+        </button>
+        <button class="row-action-btn delete-btn" onclick="event.stopPropagation(); deleteSingleFileScan(${i})" title="Delete this file">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
+        </button>
+      </td>`;
     table.appendChild(row);
   });
+  syncFileScanActionButtons();
+  updateSelectAllCheckbox();
 }
 
 function openFileScanDetail(index) {
@@ -427,100 +723,79 @@ function openFileScanDetail(index) {
   ]);
 }
 
-let scanRunRows = [];
-let scanRunView = [];
-let scanRunFilter = { search: "", status: "", sortKey: "started_at", sortDir: "desc" };
-
-async function loadInventoryRuns() {
+async function generateSummaryReport() {
+  const btn = document.getElementById("summaryReportBtn");
+  const label = document.getElementById("summaryReportBtnLabel");
+  const partner = document.getElementById("fileScanPartnerFilter")?.value || "";
+  btn.disabled = true;
+  label.textContent = "Generating...";
   try {
-    const data = await fetch("/api/scan-runs").then(r => r.json());
-    scanRunRows = data.runs || [];
-    applyScanRunFilter();
+    const resp = await fetch(`/api/report/summary?company=${encodeURIComponent(partner)}`);
+    const data = await resp.json();
+    if (!data.csv && data.error) throw new Error(data.error);
+    const blob = new Blob([data.csv], { type: "text/csv" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    const now = new Date().toISOString().slice(0, 19).replace(/[:]/g, "-");
+    const suffix = partner ? `-${partner.replace(/[^a-z0-9]+/gi, "_")}` : "";
+    a.download = `scan-summary-report${suffix}-${now}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   } catch (e) {
-    const table = document.getElementById("scanRunsTable");
-    if (table) table.innerHTML = `<tr><td colspan="7">Error loading performance runs.</td></tr>`;
+    alert("Failed to generate summary report: " + e.message);
   }
+  btn.disabled = false;
+  label.textContent = "Summary Report";
 }
 
-function sortScanRunRows(rows) {
-  const { sortKey, sortDir } = scanRunFilter;
-  return [...rows].sort((a, b) => {
-    const av = a[sortKey] === undefined ? "" : a[sortKey];
-    const bv = b[sortKey] === undefined ? "" : b[sortKey];
-    const cmp = compareForSort(av, bv);
-    return sortDir === "asc" ? cmp : -cmp;
-  });
-}
-
-function applyScanRunFilter() {
-  scanRunFilter.search = (document.getElementById("scanRunSearch")?.value || "").toLowerCase();
-  scanRunFilter.status = document.getElementById("scanRunStatusFilter")?.value || "";
-
-  const filtered = scanRunRows.filter(run => {
-    const matchesSearch = !scanRunFilter.search || textIncludes(run.run_id, scanRunFilter.search);
-    const matchesStatus = !scanRunFilter.status || run.status === scanRunFilter.status;
-    return matchesSearch && matchesStatus;
-  });
-
-  scanRunView = sortScanRunRows(filtered);
-  renderScanRunsTable(scanRunView);
-}
-
-function sortScanRunBy(key) {
-  if (scanRunFilter.sortKey === key) {
-    scanRunFilter.sortDir = scanRunFilter.sortDir === "asc" ? "desc" : "asc";
-  } else {
-    scanRunFilter.sortKey = key;
-    scanRunFilter.sortDir = "asc";
+async function deleteSelectedFileScans() {
+  if (fileScanSelected.size === 0) return;
+  const count = fileScanSelected.size;
+  if (!confirm(`Delete ${count} selected file scan record${count > 1 ? "s" : ""} from S3? This cannot be undone.`)) return;
+  const files = [...fileScanSelected].map(i => ({
+    key: fileScanView[i].key,
+    bucket: fileScanView[i].bucket,
+  }));
+  const btn = document.getElementById("deleteFileScansBtn");
+  btn.disabled = true;
+  btn.textContent = "Deleting...";
+  try {
+    const resp = await fetch("/api/aws/file-scans/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ files }),
+    });
+    const result = await resp.json();
+    if (!resp.ok) throw new Error(result.error || "Delete failed");
+    fileScanSelected.clear();
+    await loadInventoryFileScans();
+    alert(`Deleted ${result.deleted} file scan record${result.deleted !== 1 ? "s" : ""}.`);
+    if (result.errors && result.errors.length > 0) {
+      console.warn("Delete errors:", result.errors);
+    }
+  } catch (e) {
+    alert("Failed to delete: " + e.message);
   }
-  updateSortIndicators("#inv-panel-runs", scanRunFilter.sortKey, scanRunFilter.sortDir);
-  scanRunView = sortScanRunRows(scanRunView);
-  renderScanRunsTable(scanRunView);
+  btn.disabled = fileScanSelected.size === 0;
+  btn.textContent = "Delete Selected";
 }
 
-function renderScanRunsTable(runs) {
-  const table = document.getElementById("scanRunsTable");
-  if (!table) return;
-  table.innerHTML = "";
-  if (!runs || runs.length === 0) {
-    table.innerHTML = `<tr><td colspan="7">No performance runs recorded yet.</td></tr>`;
-    return;
+async function downloadSelectedFileScans() {
+  if (fileScanSelected.size === 0) return;
+  const files = [...fileScanSelected].map(i => fileScanView[i]);
+  const btn = document.getElementById("downloadFileScansBtn");
+  btn.disabled = true;
+  const originalLabel = btn.innerHTML;
+  for (let n = 0; n < files.length; n++) {
+    btn.innerHTML = `Downloading ${n + 1}/${files.length}...`;
+    await downloadFileByZoneKey(files[n].bucket, files[n].key);
+    if (n < files.length - 1) await new Promise(r => setTimeout(r, 400));
   }
-  runs.forEach((run, i) => {
-    const row = document.createElement("tr");
-    row.style.cursor = "pointer";
-    row.onclick = () => openScanRunDetail(i);
-    row.innerHTML = `
-      <td><code>${run.run_id}</code></td>
-      <td><span class="badge ${run.status}">${run.status}</span></td>
-      <td>${run.file_count}</td>
-      <td>${run.total_size_mb} MB</td>
-      <td>${run.duration_seconds}s</td>
-      <td>${run.started_at}</td>
-      <td>${run.completed_at}</td>`;
-    table.appendChild(row);
-  });
-}
-
-function openScanRunDetail(index) {
-  const run = scanRunView[index];
-  openDetail(`Scan Run: ${run.run_id}`, [
-    ["Run ID", run.run_id],
-    ["Status", run.status],
-    ["File Count", run.file_count],
-    ["File Size (each)", `${run.file_size_mb} MB`],
-    ["Total Size", `${run.total_size_mb} MB`],
-    ["Wait Timeout", `${run.wait_timeout_seconds}s`],
-    ["Poll Interval", `${run.poll_seconds}s`],
-    ["Created At", run.created_at],
-    ["Started At", run.started_at],
-    ["Completed At", run.completed_at],
-    ["Duration", `${run.duration_seconds}s`],
-    ["Return Code", run.return_code],
-    ["Command", `FILE_COUNT=${run.file_count} FILE_SIZE_MB=${run.file_size_mb} WAIT_TIMEOUT_SECONDS=${run.wait_timeout_seconds} POLL_SECONDS=${run.poll_seconds} ./scripts/performance_large_scan_aws.sh`],
-    ["stdout", run.stdout || ""],
-    ["stderr", run.stderr || ""],
-  ]);
+  btn.innerHTML = originalLabel;
+  btn.disabled = fileScanSelected.size === 0;
 }
 
 showView("dashboard");

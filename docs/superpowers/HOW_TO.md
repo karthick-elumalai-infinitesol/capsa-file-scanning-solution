@@ -8,7 +8,7 @@ Enterprise file scanning pipeline: files enter via SFTP, are scanned by ClamAV o
 
 ```
                         ┌─────────────────────────────────────────────────────────────┐
-                        │                     AWS Account 203733861310                 │
+                        │                           │
                         │                         Region: us-east-2                   │
                         │                                                             │
   ┌──────────┐          │  ┌──────────────┐    ┌─────────────┐    ┌───────────────┐   │
@@ -78,7 +78,7 @@ Each partner has an isolated home directory on S3 (prefix: `partners/<partner-id
 
 ```bash
 # Upload to staging bucket — pipeline processes automatically
-aws s3 cp file.txt s3://capsa-staging-203733861310/incoming/
+aws s3 cp file.txt s3://capsa-staging-<ACNO>/incoming/
 
 # Check results in clean bucket
 aws s3 ls s3://capsa-clean-203733861310/ --recursive
